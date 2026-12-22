@@ -1,3 +1,4 @@
+import { resolveEmbed, b64decode } from '../_core/resolvers.js';
 import { get } from '../_core/http.js';
 import { run, harvest, finalize, qualityOf } from '../_core/engine.js';
 import { decodeEntities, slugify, tokens } from '../_core/match.js';
