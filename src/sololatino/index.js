@@ -642,7 +642,8 @@ function decodeF7(html) {
 }
 
 async function pelisPlayer(url, ref) {
-  const r = await req(url, { ref, frame: true });
+  const embedRef = ref || BASE + "/";
+  const r = await req(url, { ref: embedRef, frame: true });
   if (!r || !r.ok) return [];
   const html = r.text;
   const t = /(?:const\s+)?_t\s*=\s*['"]([^'"]{8,})['"]/.exec(html) || /data-tok="([^"]+)"/.exec(html);
