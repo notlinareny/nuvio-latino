@@ -1,18 +1,23 @@
 {
   "name": "nuvio-latino",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "repository": {
     "name": "nuvio-latino",
-    "version": "1.3.0",
+    "version": "1.4.0",
     "scrapers": [
       {
         "id": "sololatino",
         "name": "SoloLatino",
-        "version": "1.3.0",
-        "description": "Películas y series en latino y castellano",
+        "version": "1.4.0",
+        "description": "Películas y series en latino, inglés y castellano",
         "author": "notlinareny",
-        "filename": "sololatino.js",
+        "filename": "providers/sololatino.js",
         "supportedTypes": ["movie", "tv"],
+        "contentLanguage": ["es", "en"],
+        "formats": ["m3u8", "mp4"],
+        "logo": "https://www.google.com/s2/favicons?domain=sololatino.net&sz=128",
+        "limited": false,
+        "disabledPlatforms": [],
         "enabled": true
       }
     ]
