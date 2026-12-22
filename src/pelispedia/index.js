@@ -10,6 +10,7 @@ const site = {
   name: 'PelisPedia',
   base: BASE,
   lang: 'Latino',
+  searchPath: '/?s=',
 
   async search(self, query) {
     try {
