@@ -662,11 +662,11 @@ async function pelisPlayer(url, ref) {
   const tk = rt && qc ? fnv1a(rt + "|clk|" + qc) : "";
 
   const post = (fields) => {
-    const all = Object.assign({}, fields, rt ? { rt } : {}, tk ? { tk } : {});
+    const all = Object.assign({}, fields, rt ? { rt } : {}, tk ? { tk } : {}, { ao: BASE });
     const body = Object.keys(all).map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(all[k])).join("&");
     return req(`${PLAYER}/s.php`, {
       method: "POST",
-      ref: url,
+      ref: embedRef,
       frame: true,
       json: true,
       origin: PLAYER,
