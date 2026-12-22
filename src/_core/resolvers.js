@@ -93,13 +93,17 @@ async function dood(url, referer) {
 }
 
 async function generic(url, referer) {
-  const html = await get(url, { referer: referer });
+  const html = await get(url, { referer });
   const packed = unpack(html);
   const found = mediaUrls(packed || html);
   if (found.length) return found;
   const iframe = /<iframe[^>]+src=["']([^"']+)["']/i.exec(html);
-  if (iframe && !iframe[1].includes(new URL(url).hostname)) {
-    return generic(iframe[1].startsWith('//') ? 'https:' + iframe[1] : iframe[1], url);
+  if (iframe) {
+    const host = (url.match(/^https?:\/\/([^/]+)/) || [])[1];
+    if (iframe[1] && !iframe[1].includes(host)) {
+      const next = iframe[1].startsWith('//') ? 'https:' + iframe[1] : iframe[1];
+      return generic(next, url);
+    }
   }
   return [];
 }
