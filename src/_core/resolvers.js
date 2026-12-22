@@ -2,7 +2,7 @@ import { get } from './http.js';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
 
-function b64decode(str) {
+export function b64decode(str) {
   const clean = String(str).replace(/[^A-Za-z0-9+/=]/g, '');
   let out = '', buf = 0, bits = 0;
   for (let i = 0; i < clean.length; i++) {
