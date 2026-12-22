@@ -54,7 +54,7 @@ function videoCodes(html) {
   let m;
   while ((m = re.exec(html)) !== null) {
     try {
-      const url = Buffer.from(m[2], 'base64').toString('utf8');
+      const url = b64decode(m[2]);
       if (/^https?:\/\//.test(url)) out.push({ server: m[1], url: url });
     } catch (e) { /* ignora */ }
   }
