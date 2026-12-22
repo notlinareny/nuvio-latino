@@ -19,7 +19,7 @@ fs.mkdirSync(out, { recursive: true });
       bundle: true,
       outfile: path.join(out, name + '.js'),
       format: 'cjs',
-      platform: 'neutral',
+      platform: 'browser',
       target: 'es2016',
       minify: process.env.MINIFY === '1',
       logLevel: 'info'
