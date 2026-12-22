@@ -1,19 +1,16 @@
 "use strict";
 /**
- * SoloLatino — provider Nuvio.
+- SoloLatino — provider Nuvio.
  *
- * Orden: TMDB (es-MX alt -> original EN -> es-ES) -> embed69 PoW por IMDb -> Vidhide/Streamwish.
- * Respaldo: ficha del sitio -> token -> player.pelisserieshoy (/s.php corregido).
- * Sin dependencias de Node: sha256 y AES-256-CBC en JS puro.
+- TMDB -> IMDb (con respaldo en Wikidata) -> embed69 /f/<imdb> -> dataLink descifrado -> Vidhide/Streamwish/VOE.
+- La clave AES se deriva de LINK_CHALLENGE + LINK_SALT que vienen en la página.
+- Sin dependencias: sha256, AES-256-CBC y rot13 en JS puro.
  */
 
 const BASE = "https://sololatino.net";
-const ALT_BASE = "https://sololatino.co";
-const PLAYER = "https://player.pelisserieshoy.com";
 const EMBED = "https://embed69.org";
 const TMDB = "https://api.themoviedb.org/3";
 const TMDB_KEY = "68e094699525b18a70bab2f86b1fa706";
-const SHIELD_SALT = "sololatino_render_shield_2026";
 const BUDGET_MS = 25000;
 const MAX_STREAMS = 25;
 
@@ -26,24 +23,17 @@ let uaIdx = 0;
 const ua = () => UAS[uaIdx++ % UAS.length];
 
 const DOC_HEADERS = {
-  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
   "Sec-Fetch-Dest": "document",
   "Sec-Fetch-Mode": "navigate",
   "Sec-Fetch-Site": "none",
-  "Sec-Fetch-User": "?1",
   "Upgrade-Insecure-Requests": "1",
-  "Cache-Control": "no-cache",
 };
-const FRAME_HEADERS = {
-  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-  "Accept-Language": "es-MX,es;q=0.9,en;q=0.8",
+const FRAME_HEADERS = Object.assign({}, DOC_HEADERS, {
   "Sec-Fetch-Dest": "iframe",
-  "Sec-Fetch-Mode": "navigate",
   "Sec-Fetch-Site": "cross-site",
-  "Sec-Fetch-User": "?1",
-  "Upgrade-Insecure-Requests": "1",
-};
+});
 
 const log = (...a) => {
   try {
@@ -58,9 +48,6 @@ const clean = (s) =>
     .replace(/&amp;/g, "&")
     .replace(/&quot;/g, '"')
     .replace(/&#0?39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
     .replace(/&nbsp;/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -85,7 +72,7 @@ const slugify = (s) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
 
-/* ── sha256 puro ─────────────────────────────────────────────────────── */
+/* ── sha256 ──────────────────────────────────────────────────────────── */
 
 const SHA_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -135,13 +122,15 @@ function sha256bytes(input) {
     H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
     H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
   }
-  return Uint8Array.from(new Uint32Array(H).buffer ? Array.from(H).flatMap((x) => [(x >>> 24) & 255, (x >>> 16) & 255, (x >>> 8) & 255, x & 255]) : []);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 8; i++) {
+    out[i * 4] = (H[i] >>> 24) & 255;
+    out[i * 4 + 1] = (H[i] >>> 16) & 255;
+    out[i * 4 + 2] = (H[i] >>> 8) & 255;
+    out[i * 4 + 3] = H[i] & 255;
+  }
+  return out;
 }
-
-const sha256hex = (s) =>
-  Array.from(sha256bytes(s))
-    .map((x) => x.toString(16).padStart(2, "0"))
-    .join("");
 
 /* ── AES-128/256-CBC (descifrado) ────────────────────────────────────── */
 
@@ -249,88 +238,26 @@ function aesCbcDecrypt(ct, key, iv) {
   return pad > 0 && pad <= 16 ? out.subarray(0, out.length - pad) : out;
 }
 
-/* ── jar + reloj ─────────────────────────────────────────────────────── */
-
-const jar = Object.create(null);
-let clockSkew = 0;
-
-function cookieHeader(host) {
-  const box = jar[host];
-  if (!box) return "";
-  return Object.keys(box).map((k) => k + "=" + box[k]).join("; ");
-}
-
-function storeCookies(host, res) {
-  try {
-    const d = res.headers.get("date");
-    if (d) {
-      const t = Date.parse(d);
-      if (t) clockSkew = t - Date.now();
-    }
-  } catch (_) {}
-  let raw = null;
-  try {
-    raw = res.headers.getSetCookie ? res.headers.getSetCookie() : null;
-  } catch (_) {}
-  if (!raw) {
-    try {
-      const one = res.headers.get("set-cookie");
-      raw = one ? one.split(/,(?=[^;,]+=)/) : [];
-    } catch (_) {
-      raw = [];
-    }
-  }
-  for (const line of raw || []) {
-    const pair = String(line).split(";")[0];
-    const i = pair.indexOf("=");
-    if (i <= 0) continue;
-    jar[host] = jar[host] || Object.create(null);
-    jar[host][pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
-  }
-}
-
-const shield = (token, skew) => {
-  const minute = Math.floor((Date.now() + clockSkew + (skew || 0)) / 60000);
-  return sha256hex(token + ":" + minute + ":" + SHIELD_SALT).slice(0, 16);
-};
-
-const fnv1a = (s) => {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return (h >>> 0).toString(16);
-};
+const rot13 = (s) =>
+  String(s).replace(/[a-zA-Z]/g, (c) => {
+    const b = c <= "Z" ? 65 : 97;
+    return String.fromCharCode(((c.charCodeAt(0) - b + 13) % 26) + b);
+  });
 
 /* ── HTTP ────────────────────────────────────────────────────────────── */
 
 async function req(url, o) {
   o = o || {};
-  const host = (String(url).match(/^https?:\/\/([^/]+)/) || [])[1] || "";
   const headers = Object.assign({ "User-Agent": o.ua || ua() }, o.frame ? FRAME_HEADERS : DOC_HEADERS, o.headers || {});
   if (o.ref) headers.Referer = o.ref;
-  if (o.origin) headers.Origin = o.origin;
-  const ck = cookieHeader(host);
-  if (ck) headers.Cookie = ck;
-  if (o.body && !headers["Content-Type"]) headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8";
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), o.timeout || 12000);
   try {
-    const res = await fetch(url, { method: o.method || "GET", headers, body: o.body, redirect: "follow", signal: ctrl.signal });
-    storeCookies(host, res);
+    const res = await fetch(url, { headers, redirect: "follow", signal: ctrl.signal });
     const text = await res.text();
     if (!res.ok) log("HTTP", res.status, url.slice(0, 70));
-    const out = { status: res.status, ok: res.ok, url: res.url || url, text };
-    if (o.json) {
-      try {
-        out.json = JSON.parse(text);
-      } catch (_) {
-        out.json = null;
-      }
-    }
-    return out;
+    return { status: res.status, ok: res.ok, url: res.url || url, text };
   } catch (e) {
     log("red", url.slice(0, 70), e && e.message);
     return null;
@@ -339,260 +266,99 @@ async function req(url, o) {
   }
 }
 
-async function fetchDoc(url) {
-  let r = await req(url, { ref: BASE + "/" });
-  if ((!r || !r.ok) && url.indexOf(BASE) === 0) r = await req(url.replace(BASE, ALT_BASE), { ref: ALT_BASE + "/" });
-  return r && r.ok ? r.text : null;
-}
-
-/* ── TMDB ────────────────────────────────────────────────────────────── */
+/* ── TMDB / IMDb ─────────────────────────────────────────────────────── */
 
 async function tmdbInfo(id, type) {
   const kind = type === "tv" || type === "series" ? "tv" : "movie";
   const mk = (lang, extra) =>
-    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=${lang}${extra}`, {
-      json: true,
-      headers: { Accept: "application/json" },
-    });
+    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=${lang}${extra}`, { headers: { Accept: "application/json" } });
 
   const [mx, en, es] = await Promise.all([
     mk("es-MX", "&append_to_response=alternative_titles,external_ids"),
     mk("en-US", "&append_to_response=external_ids"),
     mk("es-ES", ""),
   ]);
-
-  const base = (mx && mx.json) || (en && en.json) || (es && es.json);
+  const parse = (r) => {
+    try {
+      return r && r.ok ? JSON.parse(r.text) : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  const a = parse(mx), b = parse(en), c = parse(es);
+  const base = a || b || c;
   if (!base) return null;
 
-  const mxTitles = [base.title, base.name].filter(Boolean);
-  const mxAlts = (((mx && mx.json && mx.json.alternative_titles) || {}).titles || [])
-    .map((t) => t && t.title)
-    .filter(Boolean);
-  const enTitles = [en && en.json && en.json.title, en && en.json && en.json.name, base.original_title, base.original_name].filter(Boolean);
-  const esTitles = [es && es.json && es.json.title, es && es.json && es.json.name].filter(Boolean);
+  const titles = uniq([
+    a && a.title, a && a.name,
+    ...(((a && a.alternative_titles) || {}).titles || []).map((t) => t && t.title),
+    b && b.title, b && b.name, base.original_title, base.original_name,
+    c && c.title, c && c.name,
+  ]).slice(0, 12);
 
   const year = Number(String(base.release_date || base.first_air_date || "").slice(0, 4)) || null;
-  const imdb = ((mx && mx.json && mx.json.external_ids) || (en && en.json && en.json.external_ids) || {}).imdb_id || "";
+  let imdb = ((a && a.external_ids) || (b && b.external_ids) || {}).imdb_id || "";
+  if (!imdb) imdb = await imdbFromWikidata(id, kind);
 
-  // Orden de búsqueda: latino, después inglés, después castellano.
-  const ordered = uniq([...mxTitles, ...mxAlts, ...enTitles, ...esTitles]).slice(0, 12);
-  return { titles: ordered, year, kind, imdb };
+  return { titles, year, kind, imdb };
 }
 
-/* ── búsqueda ────────────────────────────────────────────────────────── */
+const WIKI_UA = "nuvio-latino/1.4 (https://github.com/notlinareny/nuvio-latino)";
 
-function queryVariants(title) {
-  const out = new Set();
-  const push = (s) => {
-    const q = clean(s);
-    if (q.length >= 2) out.add(q);
-  };
-  push(title);
-  push(title.split(":")[0]);
-  push(title.split(" - ")[0]);
-  push(title.replace(/\((?:19|20)\d{2}\)/g, ""));
-  push(title.replace(/\b(?:parte|part|vol\.?|temporada)\s*\d+\b/gi, ""));
-  return [...out];
-}
-
-const EN_ES = [
-  ["avengers", "vengadores"],
-  ["the", "los"],
-  ["spider", "spider"],
-  ["guardians", "guardianes"],
-  ["war", "guerra"],
-  ["iron", "hierro"],
-];
-
-function slugCandidates(t) {
-  const out = new Set();
-  for (const title of t.titles) {
-    for (const q of queryVariants(title)) {
-      const s = slugify(q);
-      if (!s) continue;
-      out.add(s);
-      if (t.year) out.add(s + "-" + t.year);
-      if (/^(los|las|el|la|the)\s/i.test(q)) out.add(slugify(q.replace(/^(los|las|el|la|the)\s+/i, "")));
-      // bidireccional: el sitio suele usar el título inglés
-      for (const [en, es] of EN_ES) {
-        if (new RegExp("^" + en + "\\b").test(s)) out.add(s.replace(new RegExp("^" + en), es));
-        if (new RegExp("^" + es + "\\b").test(s)) out.add(s.replace(new RegExp("^" + es), en));
-      }
-    }
+async function imdbFromWikidata(tmdbId, kind) {
+  const prop = kind === "movie" ? "P4947" : "P4983";
+  const q =
+    "SELECT ?imdb WHERE { ?item wdt:" + prop + ' "' + String(tmdbId).replace(/\D/g, "") + '"; wdt:P345 ?imdb } LIMIT 1';
+  const r = await req("https://query.wikidata.org/sparql?format=json&query=" + encodeURIComponent(q), {
+    headers: { Accept: "application/json", "User-Agent": WIKI_UA },
+  });
+  try {
+    const row = JSON.parse(r.text).results.bindings[0];
+    return row ? row.imdb.value : "";
+  } catch (_) {
+    return "";
   }
-  return [...out].slice(0, 20);
 }
 
-function scoreOf(cand, title, year) {
-  const a = norm(cand.title);
-  const b = norm(title);
-  if (!a || !b) return 90;
-  let s = 90;
-  if (a === b) s = 0;
-  else if (a.startsWith(b) || b.startsWith(a)) s = 1;
-  else {
-    const bt = new Set(a.split(" "));
-    const need = b.split(" ").filter((x) => x.length > 2);
-    if (need.length) {
-      const hit = need.filter((x) => bt.has(x)).length;
-      if (hit === need.length) s = 2;
-      else if (hit / need.length >= 0.6) s = 4;
-      else if (a.includes(b)) s = 6;
-    }
+/* ── dataLink ────────────────────────────────────────────────────────── */
+
+const between = (s, a, b) => {
+  const i = s.indexOf(a);
+  if (i < 0) return "";
+  const j = s.indexOf(b, i + a.length);
+  return j < 0 ? "" : s.slice(i + a.length, j);
+};
+
+function linkEmbeds(html) {
+  const challenge = between(html, "LINK_CHALLENGE = '", "'") || between(html, 'LINK_CHALLENGE = "', '"');
+  const salt = between(html, "LINK_SALT = '", "'") || between(html, "LINK_SALT = \"", '"');
+  const raw = between(html, "dataLink = ", "];");
+  if (!challenge || !salt || !raw) return [];
+
+  let blocks;
+  try {
+    blocks = JSON.parse(raw + "]");
+  } catch (_) {
+    return [];
   }
-  if (year && cand.year) s += Math.abs(cand.year - year) <= 1 ? 0 : 15;
-  else if (year) s += 4;
-  return s;
-}
-
-function parseCards(html, type) {
+  const key = sha256bytes(challenge + salt);
   const out = [];
-  const seen = new Set();
-  const re = /<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    let url = clean(m[1]).split("#")[0].replace(/[?#].*$/, "");
-    if (!/\/(pelicula|serie)\//.test(url) || /\/persona\//.test(url)) continue;
-    if (url.startsWith("//")) url = "https:" + url;
-    else if (url.startsWith("/")) url = BASE + url;
-    if (!/^https?:\/\//.test(url) || seen.has(url)) continue;
-    seen.add(url);
-    const block = m[2];
-    const alt = /alt="([^"]*)"/.exec(block);
-    const ttl = /card__title[^>]*>([^<]+)</.exec(block);
-    const label = clean(alt && alt[1] ? alt[1] : ttl ? ttl[1] : block.replace(/<[^>]+>/g, " ").slice(0, 90));
-    const yr = /card__year">((?:19|20)\d{2})</.exec(block) || /\b((?:19|20)\d{2})\b/.exec(block);
-    out.push({ url, type: /\/serie\//.test(url) ? "serie" : "pelicula", title: label, year: yr ? Number(yr[1]) : null });
-  }
-  return out.filter((c) => (type ? c.type === type : true));
-}
-
-async function probeSlug(slug, type) {
-  const url = `${BASE}/${type}/${slug}`;
-  const r = await req(url, { ref: BASE + "/" });
-  if (!r || !r.ok || !/server-btn|data-player-token/.test(r.text)) return null;
-  log("slug OK", slug);
-  return url;
-}
-
-async function searchSite(query, type) {
-  const tipo = type === "serie" ? "series" : "peliculas";
-  const html = await fetchDoc(`${BASE}/buscar?q=${encodeURIComponent(query)}&tipo=${tipo}`);
-  return html ? parseCards(html, type) : [];
-}
-
-async function findEntry(info, kind) {
-  const want = kind === "tv" ? "serie" : "pelicula";
-  const found = [];
-  const seen = new Set();
-  const keep = (c) => {
-    if (!c || seen.has(c.url)) return;
-    seen.add(c.url);
-    found.push(c);
-  };
-  const good = () => found.some((f) => f.type === want && info.titles.some((t) => scoreOf(f, t, info.year) <= 2));
-
-  for (const slug of slugCandidates(info)) {
-    if (good()) break;
-    const hit = await probeSlug(slug, want);
-    if (hit) keep({ url: hit, type: want, title: slug.replace(/-/g, " "), year: info.year });
-  }
-
-  if (!good()) {
-    for (const title of info.titles.slice(0, 4)) {
-      for (const q of queryVariants(title)) {
-        (await searchSite(q, want)).forEach(keep);
-        if (good()) break;
-      }
-      if (good()) break;
+  for (const block of blocks || []) {
+    for (const e of block.sortedEmbeds || []) {
+      if (e.type && e.type !== "video") continue;
+      const blob = b64bytes(e.link || "");
+      if (!blob || blob.length < 32) continue;
+      try {
+        const url = new TextDecoder().decode(aesCbcDecrypt(blob.subarray(16), key, blob.subarray(0, 16)));
+        const clean_ = url.replace(/`/g, "").trim();
+        if (/^https?:\/\//.test(clean_)) out.push({ lang: block.video_language || "LAT", server: e.servername || "Servidor", url: clean_ });
+      } catch (_) {}
     }
-  }
-
-  let best = null;
-  let bestScore = Infinity;
-  for (const c of found) {
-    for (const t of info.titles) {
-      const s = scoreOf(c, t, info.year) + (c.type === want ? 0 : 30);
-      if (s < bestScore) {
-        bestScore = s;
-        best = c;
-      }
-    }
-  }
-  log("candidatos", found.length, "mejor =", best && best.title, bestScore);
-  return bestScore <= 12 ? best : null;
-}
-
-/* ── ficha ───────────────────────────────────────────────────────────── */
-
-function parseFicha(html) {
-  const groups = [];
-  const gre = /data-lang-group="([a-zA-Z]{2,5})"/gi;
-  let g;
-  while ((g = gre.exec(html)) !== null) groups.push({ at: g.index, lang: g[1].toLowerCase() });
-  const langAt = (pos) => {
-    let l = "";
-    for (const x of groups) if (x.at < pos) l = x.lang;
-    return l;
-  };
-
-  const out = [];
-  const bre = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
-  let b;
-  while ((b = bre.exec(html)) !== null) {
-    if (!/server-btn/i.test(b[1])) continue;
-    const resolved = /data-resolved-url="([^"]+)"/i.exec(b[1]);
-    const token = /data-player-token="([^"]+)"/i.exec(b[1]);
-    if (!resolved && !token) continue;
-    const label = clean(b[2].replace(/<[^>]+>/g, " ")).replace(/^[^\wÁÉÍÓÚÑáéíóúñ+]+/, "");
-    out.push({
-      lang: langAt(b.index),
-      label: label || "Servidor",
-      url: resolved ? clean(resolved[1]) : "",
-      token: token ? clean(token[1]) : "",
-    });
   }
   return out;
 }
 
-const csrfFrom = (html) => {
-  const m = /<meta\s+name="csrf-token"\s+content="([^"]+)"/i.exec(html);
-  return m ? m[1] : "";
-};
-
-async function resolveToken(token, ref, csrf) {
-  await req(`${BASE}/sanctum/csrf-cookie`, { ref });
-  let xsrf = jar["sololatino.net"] && jar["sololatino.net"]["XSRF-TOKEN"];
-
-  for (const skew of [0, -60000]) {
-    const headers = {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "X-Requested-With": "XMLHttpRequest",
-      "X-SL-Render": shield(token, skew),
-      Origin: BASE,
-      "Sec-Fetch-Dest": "empty",
-      "Sec-Fetch-Mode": "cors",
-      "Sec-Fetch-Site": "same-origin",
-    };
-    if (xsrf) headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf);
-    else if (csrf) headers["X-CSRF-TOKEN"] = csrf;
-
-    const r = await req(`${BASE}/api/player-url`, { method: "POST", ref, json: true, headers, body: JSON.stringify({ t: token }) });
-    const d = r && r.json;
-    if (d && d.url) {
-      log("token resuelto", d.type || "");
-      return d.url;
-    }
-    if (r && r.status === 419) {
-      await req(`${BASE}/sanctum/csrf-cookie`, { ref });
-      xsrf = jar["sololatino.net"] && jar["sololatino.net"]["XSRF-TOKEN"];
-    }
-  }
-  return null;
-}
-
-/* ── unpack + iframes ────────────────────────────────────────────────── */
+/* ── unpack / media ──────────────────────────────────────────────────── */
 
 function unpack(src) {
   const m = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/.exec(src);
@@ -618,79 +384,11 @@ const mediaUrls = (text) => {
   return out;
 };
 
-const AD_HOSTS = /(popads|profiton|displayvertising|adsco|doubleclick|googlesyndication|google\.com|about:blank)/i;
 const isVideo = (u) => /\.(m3u8|mp4|mkv)(\?|$)/i.test(u);
-
-function iframesOf(html, ref) {
-  const out = [];
-  const re = /<iframe\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    let u = clean(m[1]);
-    if (!u || u.startsWith("about:")) continue;
-    if (u.startsWith("//")) u = "https:" + u;
-    else if (u.startsWith("/")) {
-      try {
-        u = new URL(u, ref).href;
-      } catch (_) {
-        continue;
-      }
-    }
-    if (!/^https?:/.test(u) || AD_HOSTS.test(u)) continue;
-    out.push(u);
-  }
-  return uniq(out);
-}
-
-/* ── PoW de embed69 ──────────────────────────────────────────────────── */
-
-const between = (s, a, b) => {
-  const i = s.indexOf(a);
-  if (i < 0) return "";
-  const j = s.indexOf(b, i + a.length);
-  return j < 0 ? "" : s.slice(i + a.length, j);
+const vibuxerUrl = (url) => {
+  const code = (url.match(/\/(?:e|v|embed)\/([A-Za-z0-9]+)/) || [])[1];
+  return code ? "https://vibuxer.com/e/" + code : "";
 };
-
-function powKey(challenge, difficulty, salt) {
-  const prefix = "0".repeat(difficulty);
-  let nonce = 0;
-  while (!sha256hex(challenge + nonce).startsWith(prefix)) nonce++;
-  return sha256bytes(challenge + nonce + salt);
-}
-
-function powEmbeds(html) {
-  const challenge = between(html, "const POW_CHALLENGE = '", "';") || between(html, 'POW_CHALLENGE = "', '";');
-  const difficulty = parseInt(between(html, "const POW_DIFFICULTY = ", ";") || between(html, "POW_DIFFICULTY = ", ";"), 10);
-  const salt = between(html, "const POW_SALT = '", "';") || between(html, 'POW_SALT = "', '";');
-  const raw = between(html, "dataLink = ", ";");
-  if (!challenge || isNaN(difficulty) || !salt || !raw) return [];
-
-  let blocks;
-  try {
-    blocks = JSON.parse(raw);
-  } catch (_) {
-    return [];
-  }
-  const key = powKey(challenge, difficulty, salt);
-  const out = [];
-  for (const block of blocks || []) {
-    for (const e of block.sortedEmbeds || []) {
-      if (e.type && e.type !== "video") continue;
-      if (/filemoon|1fichier|fireload/i.test(e.servername || "")) continue;
-      const blob = b64bytes(e.link || "");
-      if (!blob || blob.length < 32) continue;
-      const iv = blob.subarray(0, 16);
-      const ct = blob.subarray(16);
-      try {
-        const url = new TextDecoder().decode(aesCbcDecrypt(ct, key, iv));
-        if (/^https?:\/\//.test(url)) out.push({ lang: block.video_language || "LAT", server: e.servername || "Servidor", url });
-      } catch (_) {}
-    }
-  }
-  return out;
-}
-
-/* ── resolvers de host ───────────────────────────────────────────────── */
 
 async function fromPacked(url, ref) {
   const r = await req(url, { ref, frame: true });
@@ -702,136 +400,38 @@ async function fromPacked(url, ref) {
   return file ? [file[1].replace(/\\\//g, "/")] : [];
 }
 
-async function generic(url, ref) {
+async function voe(url, ref) {
   const r = await req(url, { ref, frame: true });
   if (!r || !r.ok) return [];
-  const packed = unpack(r.text);
-  const found = mediaUrls(packed || r.text);
-  if (found.length) return found;
-  const inner = iframesOf(r.text, r.url);
-  if (inner.length) return generic(inner[0], url);
+  const direct = mediaUrls(r.text);
+  if (direct.length) return direct;
+  for (const raw of r.text.match(/["']([A-Za-z0-9+/=]{80,})["']/g) || []) {
+    try {
+      const dec = rot13(atob(raw.slice(1, -1)));
+      const u = /(https?:\/\/[^"'\\\s]+\.(?:m3u8|mp4)[^"'\\\s]*)/.exec(dec);
+      if (u) return [u[1]];
+    } catch (_) {}
+  }
   return [];
 }
 
-const HOSTS = [
-  { re: /(streamwish|hlswish|filelions|vidhide|filemoon|hgcloud|vibuxer|premilkyway|embedwish)/i, fn: fromPacked },
-  { re: /(voe|loritrainingstate)/i, fn: fromPacked },
-];
-
-async function resolveHost(url, ref) {
-  const hit = HOSTS.find((h) => h.re.test(url));
-  try {
-    const urls = await (hit ? hit.fn : generic)(url, ref);
-    return urls.filter((u) => /^https?:\/\//.test(u) && !/\.(jpg|png|webp|css|js)$/i.test(u));
-  } catch (_) {
-    return [];
-  }
-}
-
-/* ── player pelisserieshoy (respaldo) ────────────────────────────────── */
-
-function extractRt(html) {
-  const qk = /var\s+_qk\s*=\s*(\[[^\]]+\])/.exec(html);
-  const fn = /function\s+_q9\s*\(\)\s*\{\s*return\s+([^}]+);\s*\}/.exec(html);
-  if (!qk || !fn) return "";
-  try {
-    const arr = JSON.parse(qk[1]);
-    return fn[1]
-      .split("+")
-      .map((p) => {
-        const i = /\[(\d+)\]/.exec(p);
-        return i ? arr[parseInt(i[1], 10)] : "";
-      })
-      .join("");
-  } catch (_) {
-    return "";
-  }
-}
-
-async function pelisPlayer(url, ref) {
+async function generic(url, ref) {
   const r = await req(url, { ref, frame: true });
   if (!r || !r.ok) return [];
-  const html = r.text;
+  const found = mediaUrls(unpack(r.text) || r.text);
+  return found;
+}
 
-  const t = /(?:const\s+)?_t\s*=\s*['"]([^'"]{8,})['"]/.exec(html) || /data-tok="([^"]+)"/.exec(html);
-  if (!t) {
-    log("player sin _t");
-    return [];
+async function resolveHost(url, ref) {
+  const fn = /voe|loritrainingstate/i.test(url) ? voe : /streamwish|hlswish|strwish|filelions|vidhide|filemoon|vibuxer|hgcloud/i.test(url) ? fromPacked : generic;
+  const tries = uniq([url, /streamwish|hlswish|strwish|filelions/i.test(url) ? vibuxerUrl(url) : ""]);
+  for (const t of tries) {
+    try {
+      const urls = (await fn(t, ref)).filter((u) => /^https?:\/\//.test(u) && !/\.(jpg|png|webp|css|js)$/i.test(u));
+      if (urls.length) return urls;
+    } catch (_) {}
   }
-  const tok = t[1];
-  const rt = extractRt(html);
-  const qc = (/_qc\s*=\s*"([^"]*)"/.exec(html) || [])[1] || "";
-  const tk = rt && qc ? fnv1a(rt + "|clk|" + qc) : "";
-
-  // Referer y Origin son del propio player: el POST lo hace su JS dentro del iframe.
-  const post = (fields) => {
-    const all = Object.assign({}, fields, rt ? { rt } : {}, tk ? { tk } : {}, { ao: BASE });
-    const body = Object.keys(all)
-      .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(all[k]))
-      .join("&");
-    return req(`${PLAYER}/s.php`, {
-      method: "POST",
-      ref: r.url,
-      frame: true,
-      json: true,
-      origin: PLAYER,
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Requested-With": "XMLHttpRequest",
-        Accept: "application/json, text/plain, */*",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-      },
-      body,
-    });
-  };
-
-  const click = () => post({ a: "click", tok, ts: String(Date.now()) });
-
-  await click();
-  let scan = await post({ a: "1", tok });
-  let d = scan && scan.json;
-  if (d && (d.error === "no_click" || d.error === "rate_limited")) {
-    await click();
-    scan = await post({ a: "1", tok });
-    d = scan && scan.json;
-  }
-  if (!d) return [];
-  if (d.error) log("s.php", d.error);
-
-  // Esquema nuevo: langs_s agrupado. Esquema viejo: s plano.
-  const list = [];
-  if (d.langs_s && typeof d.langs_s === "object") {
-    for (const lang of ["LAT", "ESP", "SUB"]) {
-      for (const item of d.langs_s[lang] || []) list.push({ lang, label: item[0], hash: item[1] });
-    }
-  } else if (Array.isArray(d.s)) {
-    for (const item of d.s) list.push({ lang: "LAT", label: item[0], hash: item[1] });
-  }
-  log("escaneo", list.length);
-
-  const out = [];
-  for (const item of list) {
-    if (!item.hash) continue;
-    const g = await post({ a: "2", v: item.hash, tok });
-    const x = g && g.json;
-    if (!x || x.type === "error") continue;
-    const target = x.u || x.url;
-    if (!target) continue;
-    if (x.sig) {
-      out.push({
-        lang: item.lang,
-        label: item.label || "Servidor",
-        url: `${PLAYER}/p.php?url=${encodeURIComponent(target)}&sig=${encodeURIComponent(x.sig)}${x.ctx ? "&ctx=" + encodeURIComponent(x.ctx) : ""}`,
-        kind: "m3u8",
-      });
-    } else if (/^https?:/.test(target) && isVideo(target)) {
-      out.push({ lang: item.lang, label: item.label || "Servidor", url: target, kind: "m3u8" });
-    }
-  }
-  log("pelis resueltos", out.length, "de", list.length);
-  return out;
+  return [];
 }
 
 /* ── calidad ─────────────────────────────────────────────────────────── */
@@ -841,51 +441,128 @@ const qualityOf = (text) => {
   const m = /\b(2160|1440|1080|720|480|360)p\b/i.exec(text || "");
   return m ? m[1] + "p" : "Auto";
 };
-
 const LANG_LABEL = { LAT: "Latino", ESP: "Castellano", SUB: "Subtitulado" };
 
-/* ── ruta embed69 ────────────────────────────────────────────────────── */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const heightQuality = (h) =>
+  h >= 2160 ? "2160p" : h >= 1440 ? "1440p" : h >= 1080 ? "1080p" : h >= 720 ? "720p" : h >= 480 ? "480p" : h >= 360 ? "360p" : "Auto";
+
+/* Lee el master y devuelve las variantes reales; descarta hls4 (segmentos con cabecera PNG). */
+async function variantsOf(url, ref) {
+  if (/\/hls4\//.test(url)) return [];
+  const r = await req(url, { ref, frame: true });
+  if (!r || !r.ok) return [];
+  const out = [];
+  const re = /#EXT-X-STREAM-INF:([^\n]*)\n([^\n#]+)/g;
+  let m;
+  while ((m = re.exec(r.text)) !== null) {
+    const h = (/RESOLUTION=\d+x(\d+)/.exec(m[1]) || [])[1];
+    try {
+      out.push({ url: new URL(m[2].trim(), url).href, height: Number(h) || 0 });
+    } catch (_) {}
+  }
+  return out.length ? out : [{ url, height: 0 }];
+}
+
+/* ── embed69 ─────────────────────────────────────────────────────────── */
+
+async function resolveGroup(group, ref) {
+  const out = [];
+  for (const e of group) {
+    let urls = await resolveHost(e.url, ref);
+    if (!urls.length) {
+      await sleep(600);
+      urls = await resolveHost(e.url, ref);
+    }
+    if (!urls.length) {
+      log("sin resolver", e.lang, e.server);
+      continue;
+    }
+    for (const u of urls) out.push({ lang: e.lang, server: e.server, url: u });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
 
 async function viaEmbed(info, season, episode) {
   if (!info.imdb) return [];
   const id = info.kind === "tv" ? `${info.imdb}-${season || 1}x${String(episode || 1).padStart(2, "0")}` : info.imdb;
-  const r = await req(`${EMBED}/video/${id}`, { ref: BASE + "/", frame: true, timeout: 20000 });
-  if (!r || !r.ok) {
-    log("embed69", r && r.status);
-    return [];
-  }
-  const embeds = powEmbeds(r.text);
-  if (!embeds.length) {
-    log("embed69 sin PoW");
-    return [];
-  }
-  log("PoW ok", embeds.length);
 
-  const out = [];
-  const order = { LAT: 0, ESP: 1, SUB: 2 };
-  embeds.sort((a, b) => (order[a.lang] ?? 3) - (order[b.lang] ?? 3));
-  for (const e of embeds) {
-    const found = await resolveHost(e.url, r.url);
-    for (const u of found) {
-      out.push({
-        name: "SoloLatino",
-        title: `${LANG_LABEL[e.lang] || "Latino"} · ${e.server}`,
-        quality: qualityOf(u),
-        url: u,
-        headers: { Referer: r.url, "User-Agent": ua() },
-      });
+  for (const path of [`${EMBED}/f/${id}`, `${EMBED}/video/${id}`]) {
+    const r = await req(path, { ref: BASE + "/", frame: true, timeout: 20000 });
+    if (!r || !r.ok) continue;
+    const embeds = linkEmbeds(r.text);
+    if (!embeds.length) {
+      log("embed69 sin dataLink", path);
+      continue;
     }
-    if (out.length >= 6) break;
+    log("embeds", embeds.length);
+    await sleep(300);
+
+    for (const lang of ["LAT", "ESP", "SUB"]) {
+      const group = embeds.filter((e) => e.lang === lang);
+      if (!group.length) continue;
+
+      const flat = await resolveGroup(group, r.url);
+      if (!flat.length) continue;
+
+      const out = [];
+      for (const s of flat) {
+        for (const v of await variantsOf(s.url, r.url)) {
+          out.push({
+            name: "SoloLatino",
+            title: `${LANG_LABEL[s.lang] || "Latino"} · ${s.server}`,
+            quality: heightQuality(v.height),
+            url: v.url,
+            headers: { Referer: r.url, "User-Agent": ua() },
+          });
+          if (out.length >= 10) break;
+        }
+        if (out.length >= 10) break;
+      }
+      if (out.length) return out;
+    }
   }
-  return out;
+  return [];
+}
+
+/* ── ficha (respaldo "abrir en el sitio") ────────────────────────────── */
+
+const EN_ES = [["avengers", "vengadores"], ["war", "guerra"], ["guardians", "guardianes"], ["iron", "hierro"]];
+
+function slugCandidates(info) {
+  const out = new Set();
+  for (const title of info.titles) {
+    const s = slugify(title);
+    if (!s) continue;
+    out.add(s);
+    if (info.year) out.add(s + "-" + info.year);
+    for (const [en, es] of EN_ES) {
+      if (new RegExp("^" + en + "\\b").test(s)) out.add(s.replace(new RegExp("^" + en), es));
+      if (new RegExp("^" + es + "\\b").test(s)) out.add(s.replace(new RegExp("^" + es), en));
+    }
+  }
+  return [...out].slice(0, 16);
+}
+
+async function findFicha(info) {
+  const tipo = info.kind === "tv" ? "serie" : "pelicula";
+  for (const slug of slugCandidates(info)) {
+    const url = `${BASE}/${tipo}/${slug}`;
+    const r = await req(url, { ref: BASE + "/" });
+    if (r && r.ok && /server-btn|data-player-token/.test(r.text)) {
+      log("ficha OK", slug);
+      return info.kind === "tv" ? `${url}/temporada-1/episodio-1` : url;
+    }
+  }
+  return null;
 }
 
 /* ── principal ───────────────────────────────────────────────────────── */
 
 async function getStreams(tmdbId, type, season, episode) {
   const started = Date.now();
-  const over = () => Date.now() - started > BUDGET_MS;
-
   try {
     const info = await tmdbInfo(tmdbId, type);
     if (!info || !info.titles.length) {
@@ -893,65 +570,18 @@ async function getStreams(tmdbId, type, season, episode) {
       return [];
     }
 
-    const out = [];
-    const seen = new Set();
-    const push = (s) => {
-      if (!s || !s.url || seen.has(s.url)) return;
-      seen.add(s.url);
-      out.push(s);
-    };
+    const out = await viaEmbed(info, season, episode);
 
-    // 1) Ruta principal: embed69 por IMDb, sin pasar por el player.
-    for (const s of await viaEmbed(info, season, episode)) push(s);
-
-    // 2) Respaldo: ficha del sitio.
-    if (!out.length && !over()) {
-      const hit = await findEntry(info, info.kind);
-      if (hit) {
-        let fichaUrl = hit.url;
-        if (info.kind === "tv") fichaUrl = `${hit.url.replace(/\/$/, "")}/temporada-${season || 1}/episodio-${episode || 1}`;
-        const html = await fetchDoc(fichaUrl);
-        if (html) {
-          const csrf = csrfFrom(html);
-          const servers = parseFicha(html);
-          log("ficha servidores", servers.length);
-
-          const pool = [];
-          const add = (url, lang, label) => {
-            if (!url || pool.some((p) => p.url === url)) return;
-            pool.push({ url, lang, label });
-          };
-          servers.forEach((s) => add(s.url, s.lang, s.label));
-          for (const s of servers) {
-            if (over()) break;
-            if (!s.token || s.url) continue;
-            const u = await resolveToken(s.token, fichaUrl, csrf);
-            if (u) add(u, s.lang, s.label);
-          }
-
-          for (const p of pool) {
-            if (over()) break;
-            if (p.url.indexOf(PLAYER) !== 0) continue;
-            for (const s of await pelisPlayer(p.url, fichaUrl)) {
-              push({
-                name: "SoloLatino",
-                title: `${LANG_LABEL[s.lang] || "Latino"} · ${s.label}`,
-                quality: qualityOf(s.url),
-                url: s.url,
-                headers: { Referer: p.url, Origin: PLAYER, "User-Agent": ua() },
-              });
-            }
-          }
-          if (!out.length) {
-            push({
-              name: "SoloLatino",
-              title: "Abrir en el sitio",
-              quality: "Auto",
-              url: fichaUrl,
-              headers: { Referer: BASE + "/", "User-Agent": ua() },
-            });
-          }
-        }
+    if (!out.length && Date.now() - started < BUDGET_MS) {
+      const ficha = await findFicha(info);
+      if (ficha) {
+        out.push({
+          name: "SoloLatino",
+          title: "Abrir en el sitio",
+          quality: "Auto",
+          url: ficha,
+          headers: { Referer: BASE + "/", "User-Agent": ua() },
+        });
       }
     }
 
@@ -963,4 +593,4 @@ async function getStreams(tmdbId, type, season, episode) {
   }
 }
 
-module.exports = { getStreams, _sha256hex: sha256hex };
+module.exports = { getStreams, _sha256hex: (s) => Array.from(sha256bytes(s)).map((x) => x.toString(16).padStart(2, "0")).join("") };
