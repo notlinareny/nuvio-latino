@@ -684,6 +684,7 @@ async function pelisPlayer(url, ref) {
     d = scan && scan.json;
   }
   if (!d) return [];
+  if (d.error) log("s.php", d.error);
 
   const list = Array.isArray(d.s) ? d.s : [];
   const out = [];
