@@ -1,10 +1,10 @@
 {
   "name": "nuvio-latino",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "private": true,
   "scripts": {
     "build": "node build.js",
-    "build:min": "MINIFY=1 node build.js"
+    "build:min": "node build.js --min"
   },
   "devDependencies": {
     "esbuild": "^0.21.0"
