@@ -1,62 +1,20 @@
 {
-  "name": "Latino Providers",
-  "version": "1.1.0",
-  "scrapers": [
-    {
-      "id": "sololatino",
-      "name": "SoloLatino",
-      "description": "Películas, series y anime en latino",
-      "version": "1.1.0",
-      "author": "lina",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/sololatino.js",
-      "enabled": true,
-      "contentLanguage": ["es"],
-      "formats": ["m3u8", "mp4"],
-      "supportsExternalPlayer": true,
-      "disabledPlatforms": []
-    },
-    {
-      "id": "doramasyt",
-      "name": "DoramaYT",
-      "description": "Doramas y kdramas subtitulados",
-      "version": "1.0.0",
-      "author": "lina",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/doramasyt.js",
-      "enabled": true,
-      "contentLanguage": ["es"],
-      "formats": ["m3u8", "mp4"],
-      "supportsExternalPlayer": true,
-      "disabledPlatforms": []
-    },
-    {
-      "id": "pelispedia",
-      "name": "PelisPedia",
-      "description": "Películas y series en latino",
-      "version": "1.0.0",
-      "author": "lina",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/pelispedia.js",
-      "enabled": true,
-      "contentLanguage": ["es"],
-      "formats": ["m3u8", "mp4"],
-      "supportsExternalPlayer": true,
-      "disabledPlatforms": []
-    },
-    {
-      "id": "animeflv",
-      "name": "AnimeFLV",
-      "description": "Anime subtitulado en español",
-      "version": "1.0.0",
-      "author": "lina",
-      "supportedTypes": ["movie", "tv"],
-      "filename": "providers/animeflv.js",
-      "enabled": true,
-      "contentLanguage": ["es"],
-      "formats": ["m3u8", "mp4"],
-      "supportsExternalPlayer": true,
-      "disabledPlatforms": []
-    }
-  ]
+  "name": "nuvio-latino",
+  "version": "1.3.0",
+  "repository": {
+    "name": "nuvio-latino",
+    "version": "1.3.0",
+    "scrapers": [
+      {
+        "id": "sololatino",
+        "name": "SoloLatino",
+        "version": "1.3.0",
+        "description": "Películas y series en latino y castellano",
+        "author": "notlinareny",
+        "filename": "sololatino.js",
+        "supportedTypes": ["movie", "tv"],
+        "enabled": true
+      }
+    ]
+  }
 }
