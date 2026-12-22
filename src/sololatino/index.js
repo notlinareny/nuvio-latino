@@ -427,17 +427,17 @@ async function findEntries(info, wantType) {
       const hit = await probeDirect(slug, wantType);
       if (hit) { hit.title = hit.title || title; log('slug directo OK', slug); push(hit); }
     }
-    if (pool.some(i => i.type === wantType && scoreOf(i, title, info.year) <= 1)) break;
+    if (pool.some(i => i.type === wantType && scoreOf(i, title, info.year) <= 4)) break;
   }
 
-  if (!pool.some(i => i.type === wantType && scoreOf(i, info.titles[0] || '', info.year) <= 2)) {
+  if (!pool.some(i => i.type === wantType && scoreOf(i, info.titles[0] || '', info.year) <= 4)) {
     const budget = { left: MAX_SEARCHES };
     for (const title of info.titles.slice(0, 3)) {
       for (const q of queryVariants(title)) {
         if (budget.left <= 0) break;
         budget.left--;
-        const tipo = wantType === 'serie' ? 'series' : 'peliculas';
-        const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(q)}&tipo=${tipo}`, BASE + '/');
+        /* sin &tipo: con tipo el sitio devuelve 0 resultados */
+        const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(q)}`, BASE + '/');
         const got = parseCards(html);
         log('buscar', JSON.stringify(q), '->', got.length, 'de', html.length, 'bytes');
         if (got.length) { got.forEach(push); break; }
@@ -460,8 +460,13 @@ async function findEntries(info, wantType) {
   log('candidatos', pool.length, 'mejor =', best && best.title, bestScore);
   if (!best || bestScore > 14) return [];
 
+  /* OJO: el paréntesis de Math.min tiene que cerrar ANTES del castigo por tipo,
+     si no `...(array + 30)` hace spread de un string y devuelve NaN. */
   const ranked = pool
-    .map(it => ({ it, s: Math.min(...info.titles.map(t => scoreOf(it, t, info.year)) + (it.type === wantType ? 0 : 30)) }))
+    .map(it => ({
+      it,
+      s: Math.min(...info.titles.map(t => scoreOf(it, t, info.year))) + (it.type === wantType ? 0 : 30)
+    }))
     .filter(x => x.s <= 20)
     .sort((a, b) => a.s - b.s)
     .map(x => x.it);
