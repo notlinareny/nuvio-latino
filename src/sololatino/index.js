@@ -1,8 +1,7 @@
 'use strict';
 /* SoloLatino — scraper para Nuvio (Latino)
-   Flujo del sitio actual:
-     /buscar?q=  ->  ficha  ->  [data-lang-group="mx"] data-resolved-url
-     ->  player.pelisserieshoy.com  ->  /s.php (click, a=1, a=2)  ->  /p.php?url=&sig=
+   GET con detección de bloqueo de Cloudflare y espejo de respaldo.
+   Flujo: API suggest o /buscar -> ficha -> data-resolved-url (mx) -> s.php -> p.php
 */
 
 const BASE = 'https://sololatino.net';
@@ -11,18 +10,38 @@ const TMDB = 'https://api.themoviedb.org/3';
 const TMDB_KEY = '68e094699525b18a70bab2f86b1fa706';
 const MAX_SERVERS = 3;
 const MAX_STREAMS = 25;
+const MAX_TITLES = 2;
+const DEADLINE = 22000;
 
 const log = (...a) => { try { console.log('[sololatino]', ...a); } catch (e) {} };
 
 const UAS = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Linux; Android 13; SM-S901B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36'
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
 ];
 let uaIdx = 0;
 const ua = () => UAS[uaIdx = (uaIdx + 1) % UAS.length];
 
-/* ---------- HTTP con cookies por host ---------- */
+const BROWSER_HEADERS = {
+  'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
+  'sec-ch-ua-mobile': '?1',
+  'sec-ch-ua-platform': '"Android"',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'none',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1',
+  'Accept-Encoding': 'gzip, deflate, br'
+};
+
+const PROXIES = [
+  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+  u => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(u),
+  u => 'https://corsproxy.io/?url=' + encodeURIComponent(u)
+];
+
+/* ---------- HTTP ---------- */
 const jar = Object.create(null);
 
 function cookieFor(host) {
@@ -53,9 +72,9 @@ async function req(url, o) {
     'User-Agent': ua(),
     'Accept': o.json
       ? 'application/json, text/plain, */*'
-      : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'es-MX,es;q=0.9,en;q=0.6'
-  }, o.ref ? { Referer: o.ref } : {}, o.headers || {});
+  }, o.browser ? BROWSER_HEADERS : {}, o.ref ? { Referer: o.ref } : {}, o.headers || {});
 
   const ck = cookieFor(host);
   if (ck) headers.Cookie = ck;
@@ -84,19 +103,28 @@ async function req(url, o) {
   }
 }
 
+const blocked = t => !t || t.length < 400 ||
+  /Attention Required|Just a moment|cf-browser-verification|Enable JavaScript and cookies|__cf_chl_/i.test(t);
+
+async function getDoc(url, ref) {
+  const direct = await req(url, { ref, browser: true });
+  if (!blocked(direct)) return direct;
+  log('bloqueo directo, probando espejo', url.slice(0, 60));
+  for (const mk of PROXIES) {
+    const via = await req(mk(url), { ref: BASE + '/' });
+    if (!blocked(via)) { log('espejo OK', mk(url).slice(0, 46)); return via; }
+  }
+  return direct || '';
+}
+
 /* ---------- utilidades ---------- */
 const STOP = new Set(['the', 'a', 'an', 'of', 'and', 'to', 'in', 'on', 'la', 'el', 'los', 'las', 'de', 'del', 'y', 'un', 'una', 'que']);
 
 const norm = s => String(s || '')
-  .toLowerCase()
-  .normalize('NFD')
-  .replace(/[\u0300-\u036f]/g, '')
-  .replace(/&/g, ' y ')
-  .replace(/[^a-z0-9]+/g, ' ')
-  .trim();
+  .toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/&/g, ' y ').replace(/[^a-z0-9]+/g, ' ').trim();
 
 const tokens = s => norm(s).split(' ').filter(t => t.length > 1 && !STOP.has(t));
-
 const uniq = arr => arr.filter((v, i, a) => v && a.indexOf(v) === i);
 
 const decode = s => String(s || '')
@@ -115,7 +143,6 @@ function qualityOf(s) {
   if (/\bcam\b|\bts\b/.test(t)) return 'CAM';
   return 'Auto';
 }
-
 const QRANK = { '4K': 5, '1080p': 4, '720p': 3, '480p': 2, Auto: 1, CAM: 0 };
 
 /* ---------- TMDB ---------- */
@@ -136,8 +163,8 @@ async function tmdbInfo(id, type) {
   return { titles: uniq(titles).slice(0, 6), year, kind };
 }
 
-/* ---------- búsqueda HTML ---------- */
-function parseSearch(html) {
+/* ---------- búsqueda ---------- */
+function parseSearchHtml(html) {
   const out = [];
   const re = /<a\s+href="([^"]*\/\/(?:pelicula|serie)\/[^"]+)"[^>]*>([\s\S]{0,400}?)<img[^>]*alt="([^"]*)"/gi;
   let m;
@@ -145,21 +172,48 @@ function parseSearch(html) {
     const url = m[1].startsWith('http') ? m[1] : BASE + m[1];
     const tail = html.slice(re.lastIndex, re.lastIndex + 260);
     const y = /card__year">(\d{4})</.exec(tail);
+    out.push({ url, type: /\/serie\//.test(url) ? 'serie' : 'pelicula', title: decode(m[3]), year: y ? Number(y[1]) : null });
+  }
+  return out;
+}
+
+function mapSuggest(data) {
+  if (!Array.isArray(data)) return [];
+  const out = [];
+  for (const it of data) {
+    if (!it || !it.url || it.type === 'person') continue;
+    const url = it.url.startsWith('http') ? it.url : BASE + it.url;
+    if (!/\/(pelicula|serie)\//.test(url)) continue;
     out.push({
       url,
       type: /\/serie\//.test(url) ? 'serie' : 'pelicula',
-      title: decode(m[3]),
-      year: y ? Number(y[1]) : null
+      title: decode(it.title || ''),
+      year: Number(it.year) || null
     });
   }
   return out;
+}
+
+async function searchTitle(title) {
+  const api = await req(`${BASE}/api/search/suggest?q=${encodeURIComponent(title)}`, {
+    json: true,
+    ref: BASE + '/',
+    browser: true,
+    headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, text/plain, */*' }
+  });
+  const fromApi = mapSuggest(api);
+  if (fromApi.length) { log('API suggest', fromApi.length); return fromApi; }
+
+  const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(title)}`);
+  const fromHtml = parseSearchHtml(html);
+  log('HTML buscar', fromHtml.length);
+  return fromHtml;
 }
 
 function scoreOf(item, title, year) {
   const a = norm(item.title);
   const b = norm(title);
   if (!a || !b) return 90;
-
   let s = 90;
   if (a === b) s = 0;
   else if (a.startsWith(b) || b.startsWith(a)) s = 1;
@@ -183,15 +237,13 @@ async function findEntry(info, kind) {
   const pool = [];
   const seen = new Set();
 
-  for (const title of info.titles) {
-    const html = await req(`${BASE}/buscar?q=${encodeURIComponent(title)}`);
-    if (!html) continue;
-    for (const item of parseSearch(html)) {
+  for (const title of info.titles.slice(0, MAX_TITLES)) {
+    for (const item of await searchTitle(title)) {
       if (seen.has(item.url)) continue;
       seen.add(item.url);
       pool.push(item);
     }
-    if (pool.some(i => scoreOf(i, title, info.year) <= 2)) break;
+    if (pool.some(i => i.type === wantType && scoreOf(i, title, info.year) <= 2)) break;
   }
 
   let best = null;
@@ -202,11 +254,11 @@ async function findEntry(info, kind) {
       if (s < bestScore) { bestScore = s; best = item; }
     }
   }
-  log('búsqueda', pool.length, 'candidatos, mejor =', best && best.title, bestScore);
+  log('candidatos', pool.length, 'mejor =', best && best.title, bestScore);
   return bestScore <= 12 ? best : null;
 }
 
-/* ---------- ficha: servidores por idioma ---------- */
+/* ---------- ficha ---------- */
 function parseServers(html) {
   const groups = [];
   const gRe = /data-lang-group="([a-z]{2,5})"/gi;
@@ -225,11 +277,9 @@ function parseServers(html) {
   while ((b = bRe.exec(html)) !== null) {
     const attrs = b[1];
     if (!/server-btn/i.test(attrs)) continue;
-
     const resolved = /data-resolved-url="([^"]+)"/i.exec(attrs);
     const token = /data-player-token="([^"]+)"/i.exec(attrs);
     if (!resolved && !token) continue;
-
     const label = decode(b[2].replace(/<[^>]+>/g, ' ')).replace(/^[^\wÁÉÍÓÚÑáéíóúñ+]+/, '').trim();
     out.push({
       lang: langAt(b.index),
@@ -241,13 +291,10 @@ function parseServers(html) {
   return out;
 }
 
-/* ---------- cadena del reproductor ---------- */
+/* ---------- player ---------- */
 function fnv1a(s) {
   let h = 2166136261 >>> 0;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
   return (h >>> 0).toString(16);
 }
 
@@ -257,16 +304,15 @@ const qs = obj => Object.keys(obj)
   .join('&');
 
 async function resolvePlayer(playerUrl, fichaUrl) {
-  const html = await req(playerUrl, { ref: fichaUrl });
+  const html = await req(playerUrl, { ref: fichaUrl, browser: true });
   if (!html) return null;
 
   const tokM = /(?:const\s+)?_t\s*=\s*['"]([^'"]{8,})['"]/.exec(html) || /data-tok="([^"]+)"/.exec(html);
-  if (!tokM) { log('sin _t en el player'); return null; }
+  if (!tokM) { log('player sin _t'); return null; }
   const tok = tokM[1];
 
   const qcM = /_qc\s*=\s*"([^"]+)"/.exec(html);
   const qc = qcM ? qcM[1] : '';
-
   let qv = '';
   const qkM = /_qk\s*=\s*\[([^\]]+)\]/.exec(html);
   if (qkM) {
@@ -278,17 +324,12 @@ async function resolvePlayer(playerUrl, fichaUrl) {
   const post = params => req(`${PLAYER}/s.php`, {
     method: 'POST',
     ref: playerUrl,
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'X-Requested-With': 'XMLHttpRequest',
-      Origin: PLAYER
-    },
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest', Origin: PLAYER },
     body: qs(Object.assign({}, params, qv ? { rt: qv } : {}, qt ? { tk: qt } : {})),
     json: true
   });
 
   await post({ a: 'click', tok, ts: '1' });
-
   let scan = await post({ a: '1', tok });
   if (scan && (scan.error === 'no_click' || scan.error === 'rate_limited')) {
     await post({ a: 'click', tok, ts: '1' });
@@ -296,35 +337,31 @@ async function resolvePlayer(playerUrl, fichaUrl) {
   }
   if (!scan) return null;
 
-  let servers = [];
-  if (Array.isArray(scan.s)) servers = scan.s;
-  if ((!servers || !servers.length) && scan.langs_s) {
+  let servers = Array.isArray(scan.s) ? scan.s : [];
+  if (!servers.length && scan.langs_s) {
     const lat = scan.langs_s.mx || scan.langs_s.LAT || scan.langs_s.lat;
     if (Array.isArray(lat)) servers = lat;
     if (!servers.length) servers = Object.values(scan.langs_s).flat();
   }
-  if (!servers.length) { log('scan sin servidores'); return null; }
+  if (!servers.length) { log('scan sin servidores', scan.error || ''); return null; }
 
   const streams = [];
   for (const pair of servers.slice(0, MAX_SERVERS)) {
     const label = Array.isArray(pair) ? pair[0] : (pair && pair.label);
     const v = Array.isArray(pair) ? pair[1] : (pair && (pair.url || pair.u));
     if (!v) continue;
-
     const d = await post({ a: '2', v, tok });
     if (!d) continue;
-
     if (d.type === 'mp4' && d.u) {
-      streams.push({ label: label || 'Servidor', url: d.u, kind: 'mp4', ref: playerUrl });
+      streams.push({ label: label || 'Servidor', url: d.u, kind: 'mp4' });
     } else if (d.type === 'iframe' && d.url) {
-      streams.push({ label: label || 'Servidor', url: d.url, kind: 'iframe', ref: playerUrl });
+      streams.push({ label: label || 'Servidor', url: d.url, kind: 'iframe' });
     } else if (d.u) {
       const sig = d.sig || d.signature || '';
       streams.push({
         label: label || 'Servidor',
         url: `${PLAYER}/p.php?url=${encodeURIComponent(d.u)}&sig=${encodeURIComponent(sig)}${d.ctx ? '&ctx=' + encodeURIComponent(d.ctx) : ''}`,
-        kind: 'm3u8',
-        ref: playerUrl
+        kind: 'm3u8'
       });
     }
   }
@@ -334,51 +371,48 @@ async function resolvePlayer(playerUrl, fichaUrl) {
 
 /* ---------- entrada ---------- */
 async function getStreams(tmdbId, type, season, episode) {
-  const isTv = type === 'tv' || type === 'series';
+  const started = Date.now();
+  const late = () => Date.now() - started > DEADLINE;
 
   try {
     const info = await tmdbInfo(tmdbId, type);
-    if (!info || !info.titles.length) { log('sin datos de TMDB'); return []; }
+    if (!info || !info.titles.length) { log('sin TMDB'); return []; }
 
     const entry = await findEntry(info, info.kind);
     if (!entry) { log('sin coincidencia'); return []; }
 
     let ficha = entry.url;
     if (info.kind === 'tv') {
-      const s = season || 1;
-      const e = episode || 1;
-      ficha = `${entry.url.replace(/\/$/, '')}/temporada-${s}/episodio-${e}`;
+      ficha = `${entry.url.replace(/\/$/, '')}/temporada-${season || 1}/episodio-${episode || 1}`;
     }
 
-    const html = await req(ficha, { ref: BASE + '/' });
+    const html = await getDoc(ficha, BASE + '/');
     if (!html) { log('ficha vacía', ficha); return []; }
 
     const servers = parseServers(html);
     log('ficha', ficha, 'servidores', servers.length);
 
-    // Latino primero, luego castellano, luego sin grupo
     const order = { mx: 0, lat: 0, es: 1, '': 2 };
     servers.sort((a, b) => (order[a.lang] ?? 3) - (order[b.lang] ?? 3));
 
     const out = [];
     const seen = new Set();
+    const langName = l => (l === 'es' ? 'Castellano' : 'Latino');
 
     for (const srv of servers) {
+      if (late()) { log('tiempo agotado'); break; }
       const target = srv.url;
       if (!target) continue;
 
-      // Resolvedor propio solo para el player del sitio
       if (target.indexOf(PLAYER) === 0) {
         const got = await resolvePlayer(target, ficha);
         if (got) {
           for (const g of got) {
-            const k = g.url.split('?')[0] + (g.kind === 'm3u8' ? '#' + g.url.split('sig=')[1] : '');
-            if (seen.has(k)) continue;
-            seen.add(k);
-            const lang = srv.lang === 'es' ? 'Castellano' : 'Latino';
+            if (seen.has(g.url)) continue;
+            seen.add(g.url);
             out.push({
               name: 'SoloLatino',
-              title: `${lang} · ${srv.label}${g.kind === 'iframe' ? ' (iframe)' : ''}`,
+              title: `${langName(srv.lang)} · ${srv.label}${g.kind === 'iframe' ? ' (iframe)' : ''}`,
               quality: qualityOf(g.url + ' ' + srv.label),
               url: g.url,
               headers: {
@@ -389,12 +423,11 @@ async function getStreams(tmdbId, type, season, episode) {
             });
           }
         }
-        // El propio iframe siempre sirve de respaldo
         if (!seen.has(target)) {
           seen.add(target);
           out.push({
             name: 'SoloLatino',
-            title: `${srv.lang === 'es' ? 'Castellano' : 'Latino'} · ${srv.label} (abrir player)`,
+            title: `${langName(srv.lang)} · ${srv.label} (abrir player)`,
             quality: 'Auto',
             url: target,
             headers: { Referer: ficha, 'User-Agent': ua() }
@@ -403,12 +436,11 @@ async function getStreams(tmdbId, type, season, episode) {
         continue;
       }
 
-      // Otros hosts (embed69 y similares): se entregan como iframe
       if (!seen.has(target)) {
         seen.add(target);
         out.push({
           name: 'SoloLatino',
-          title: `${srv.lang === 'es' ? 'Castellano' : 'Latino'} · ${srv.label}`,
+          title: `${langName(srv.lang)} · ${srv.label}`,
           quality: 'Auto',
           url: target,
           headers: { Referer: ficha, 'User-Agent': ua() }
@@ -416,7 +448,6 @@ async function getStreams(tmdbId, type, season, episode) {
       }
     }
 
-    // Último recurso: la ficha del sitio
     if (!out.length) {
       out.push({
         name: 'SoloLatino',
@@ -427,10 +458,7 @@ async function getStreams(tmdbId, type, season, episode) {
       });
     }
 
-    return out
-      .sort((a, b) => QRANK[b.quality] - QRANK[a.quality])
-      .slice(0, MAX_STREAMS);
-
+    return out.sort((a, b) => QRANK[b.quality] - QRANK[a.quality]).slice(0, MAX_STREAMS);
   } catch (e) {
     log('fallo', e && e.message);
     return [];
