@@ -1,9 +1,8 @@
 'use strict';
 /* SoloLatino — scraper para Nuvio (Latino)
-   Rutas: /buscar (HTML) -> ficha -> player.pelisserieshoy.com
+   /buscar por variantes -> ficha -> player.pelisserieshoy.com
    Películas: /f/<imdb> con Sec-Fetch de iframe.
    Series/servidores con token: POST /api/player-url con X-XSRF-TOKEN + X-SL-Render.
-   Reproducción: /s.php (click, a=1, a=2) -> proxy /p.php?url=&sig=
 */
 
 const BASE = 'https://sololatino.net';
@@ -13,7 +12,7 @@ const TMDB_KEY = '68e094699525b18a70bab2f86b1fa706';
 const SHIELD_SALT = 'sololatino_render_shield_2026';
 const MAX_SERVERS = 3;
 const MAX_STREAMS = 25;
-const MAX_TITLES = 2;
+const MAX_SEARCHES = 6;
 const DEADLINE = 25000;
 
 const log = (...a) => { try { console.log('[sololatino]', ...a); } catch (e) {} };
@@ -27,9 +26,6 @@ let uaIdx = 0;
 const ua = () => UAS[uaIdx = (uaIdx + 1) % UAS.length];
 
 const DOC_NAV = {
-  'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
-  'sec-ch-ua-mobile': '?1',
-  'sec-ch-ua-platform': '"Android"',
   'Sec-Fetch-Dest': 'document',
   'Sec-Fetch-Mode': 'navigate',
   'Sec-Fetch-Site': 'none',
@@ -63,10 +59,7 @@ function cookieFor(host) {
 function absorb(host, res) {
   try {
     const d = res.headers.get('date');
-    if (d) {
-      const srv = Date.parse(d);
-      if (srv) clockSkew = srv - Date.now();
-    }
+    if (d) { const srv = Date.parse(d); if (srv) clockSkew = srv - Date.now(); }
   } catch (e) {}
   try {
     const raw = res.headers.get('set-cookie');
@@ -89,7 +82,7 @@ async function req(url, o) {
     'User-Agent': ua(),
     'Accept': o.json
       ? 'application/json, text/plain, */*'
-      : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'es-MX,es;q=0.9,en;q=0.6'
   }, o.doc ? DOC_NAV : {}, o.frame ? FRAME_NAV : {}, o.ref ? { Referer: o.ref } : {}, o.headers || {});
 
@@ -163,7 +156,7 @@ function qualityOf(s) {
 }
 const QRANK = { '4K': 5, '1080p': 4, '720p': 3, '480p': 2, Auto: 1, CAM: 0 };
 
-/* ---------- SHA-256 (para X-SL-Render) ---------- */
+/* ---------- SHA-256 ---------- */
 const SHA_K = [
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -243,6 +236,22 @@ async function tmdbInfo(id, type) {
 }
 
 /* ---------- búsqueda ---------- */
+function queryVariants(title) {
+  const out = [];
+  const add = s => {
+    s = String(s || '').trim();
+    if (s.length > 1 && !out.includes(s)) out.push(s);
+  };
+  add(title);
+  add(String(title).split(':')[0]);
+  add(String(title).split(/[:\-–—(]/)[0]);
+  const w = tokens(title);
+  if (w.length > 3) add(w.slice(0, 3).join(' '));
+  if (w.length > 2) add(w.slice(0, 2).join(' '));
+  if (w.length > 1) add(w[0]);
+  return out.slice(0, 4);
+}
+
 function parseSearchHtml(html) {
   const out = [];
   const seen = new Set();
@@ -284,19 +293,34 @@ function mapSuggest(data) {
   return out;
 }
 
-async function searchTitle(title) {
-  const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(title)}`);
-  const fromHtml = parseSearchHtml(html);
-  log('HTML buscar', fromHtml.length, 'de', html.length, 'bytes');
-  if (fromHtml.length) return fromHtml;
+async function searchTitle(title, budget) {
+  const variants = queryVariants(title);
+  const found = [];
 
-  const api = await req(`${BASE}/api/search/suggest?q=${encodeURIComponent(title)}`, {
-    json: true, ref: BASE + '/', doc: true,
-    headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, text/plain, */*' }
-  });
-  const fromApi = mapSuggest(api);
-  if (fromApi.length) log('API suggest', fromApi.length);
-  return fromApi;
+  for (const q of variants) {
+    if (budget.left <= 0) break;
+    budget.left--;
+    const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(q)}`);
+    const got = parseSearchHtml(html);
+    log('buscar', JSON.stringify(q), '->', got.length, 'de', html.length, 'bytes');
+    if (got.length) {
+      found.push(...got);
+      break;
+    }
+  }
+  if (found.length) return found;
+
+  if (budget.left > 0) {
+    budget.left--;
+    const api = await req(`${BASE}/api/search/suggest?q=${encodeURIComponent(title)}`, {
+      json: true, ref: BASE + '/', doc: true,
+      headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, text/plain, */*' }
+    });
+    const fromApi = mapSuggest(api);
+    if (fromApi.length) log('API suggest', fromApi.length);
+    return fromApi;
+  }
+  return found;
 }
 
 function scoreOf(item, title, year) {
@@ -323,11 +347,12 @@ function scoreOf(item, title, year) {
 
 async function findEntry(info, kind) {
   const wantType = kind === 'tv' ? 'serie' : 'pelicula';
+  const budget = { left: MAX_SEARCHES };
   const pool = [];
   const seen = new Set();
 
-  for (const title of info.titles.slice(0, MAX_TITLES)) {
-    for (const item of await searchTitle(title)) {
+  for (const title of info.titles.slice(0, 2)) {
+    for (const item of await searchTitle(title, budget)) {
       if (seen.has(item.url)) continue;
       seen.add(item.url);
       pool.push(item);
@@ -387,8 +412,7 @@ function metaCsrf(html) {
 
 /* ---------- API de token ---------- */
 async function resolveToken(token, fichaUrl, csrf) {
-  const host = 'sololatino.net';
-  const xsrf = jar[host] && jar[host]['XSRF-TOKEN'];
+  const xsrf = jar['sololatino.net'] && jar['sololatino.net']['XSRF-TOKEN'];
 
   for (const shift of [0, -60000]) {
     const headers = {
@@ -409,7 +433,7 @@ async function resolveToken(token, fichaUrl, csrf) {
   return null;
 }
 
-/* ---------- cadena del player ---------- */
+/* ---------- player ---------- */
 function fnv1a(s) {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
@@ -518,11 +542,9 @@ async function getStreams(tmdbId, type, season, episode) {
     const order = { mx: 0, lat: 0, es: 1, '': 2 };
     servers.sort((a, b) => (order[a.lang] ?? 3) - (order[b.lang] ?? 3));
 
-    // Candidatos a iframe del player
     const targets = [];
     const pushTarget = (url, lang, label) => {
-      if (!url) return;
-      if (targets.some(t => t.url === url)) return;
+      if (!url || targets.some(t => t.url === url)) return;
       targets.push({ url, lang, label });
     };
 
