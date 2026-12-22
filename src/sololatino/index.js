@@ -1,17 +1,20 @@
 'use strict';
 /* SoloLatino — scraper para Nuvio (Latino)
-   GET con detección de bloqueo de Cloudflare y espejo de respaldo.
-   Flujo: API suggest o /buscar -> ficha -> data-resolved-url (mx) -> s.php -> p.php
+   Rutas: /buscar (HTML) -> ficha -> player.pelisserieshoy.com
+   Películas: /f/<imdb> con Sec-Fetch de iframe.
+   Series/servidores con token: POST /api/player-url con X-XSRF-TOKEN + X-SL-Render.
+   Reproducción: /s.php (click, a=1, a=2) -> proxy /p.php?url=&sig=
 */
 
 const BASE = 'https://sololatino.net';
 const PLAYER = 'https://player.pelisserieshoy.com';
 const TMDB = 'https://api.themoviedb.org/3';
 const TMDB_KEY = '68e094699525b18a70bab2f86b1fa706';
+const SHIELD_SALT = 'sololatino_render_shield_2026';
 const MAX_SERVERS = 3;
 const MAX_STREAMS = 25;
 const MAX_TITLES = 2;
-const DEADLINE = 22000;
+const DEADLINE = 25000;
 
 const log = (...a) => { try { console.log('[sololatino]', ...a); } catch (e) {} };
 
@@ -23,7 +26,7 @@ const UAS = [
 let uaIdx = 0;
 const ua = () => UAS[uaIdx = (uaIdx + 1) % UAS.length];
 
-const BROWSER_HEADERS = {
+const DOC_NAV = {
   'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24"',
   'sec-ch-ua-mobile': '?1',
   'sec-ch-ua-platform': '"Android"',
@@ -31,18 +34,25 @@ const BROWSER_HEADERS = {
   'Sec-Fetch-Mode': 'navigate',
   'Sec-Fetch-Site': 'none',
   'Sec-Fetch-User': '?1',
-  'Upgrade-Insecure-Requests': '1',
-  'Accept-Encoding': 'gzip, deflate, br'
+  'Upgrade-Insecure-Requests': '1'
+};
+
+const FRAME_NAV = {
+  'Sec-Fetch-Dest': 'iframe',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'cross-site',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1'
 };
 
 const PROXIES = [
   u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
-  u => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(u),
-  u => 'https://corsproxy.io/?url=' + encodeURIComponent(u)
+  u => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(u)
 ];
 
 /* ---------- HTTP ---------- */
 const jar = Object.create(null);
+let clockSkew = 0;
 
 function cookieFor(host) {
   const j = jar[host];
@@ -52,7 +62,14 @@ function cookieFor(host) {
 
 function absorb(host, res) {
   try {
-    const raw = res.headers && res.headers.get ? res.headers.get('set-cookie') : null;
+    const d = res.headers.get('date');
+    if (d) {
+      const srv = Date.parse(d);
+      if (srv) clockSkew = srv - Date.now();
+    }
+  } catch (e) {}
+  try {
+    const raw = res.headers.get('set-cookie');
     if (!raw) return;
     raw.split(/,(?=[^;,]+=)/).forEach(part => {
       const pair = String(part).split(';')[0];
@@ -74,7 +91,7 @@ async function req(url, o) {
       ? 'application/json, text/plain, */*'
       : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'es-MX,es;q=0.9,en;q=0.6'
-  }, o.browser ? BROWSER_HEADERS : {}, o.ref ? { Referer: o.ref } : {}, o.headers || {});
+  }, o.doc ? DOC_NAV : {}, o.frame ? FRAME_NAV : {}, o.ref ? { Referer: o.ref } : {}, o.headers || {});
 
   const ck = cookieFor(host);
   if (ck) headers.Cookie = ck;
@@ -92,27 +109,28 @@ async function req(url, o) {
     });
     absorb(host, res);
     const text = await res.text();
-    if (!res.ok) { log('HTTP', res.status, url); return o.json ? null : ''; }
+    if (!res.ok) { log('HTTP', res.status, url.slice(0, 70)); return o.json ? null : ''; }
     if (o.json) { try { return JSON.parse(text); } catch (e) { return null; } }
     return text;
   } catch (e) {
-    log('ERR', url, e && e.message);
+    log('ERR', url.slice(0, 70), e && e.message);
     return o.json ? null : '';
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
-const blocked = t => !t || t.length < 400 ||
-  /Attention Required|Just a moment|cf-browser-verification|Enable JavaScript and cookies|__cf_chl_/i.test(t);
+const isGoogle = t => /googleg_standard|images\/branding\/google/i.test(t || '');
+const blocked = t => !t || t.length < 400 || isGoogle(t) ||
+  /Attention Required|Just a moment|cf-browser-verification|Enable JavaScript and cookies/i.test(t);
 
 async function getDoc(url, ref) {
-  const direct = await req(url, { ref, browser: true });
+  const direct = await req(url, { ref, doc: true });
   if (!blocked(direct)) return direct;
-  log('bloqueo directo, probando espejo', url.slice(0, 60));
+  log('bloqueo directo, espejo', url.slice(0, 60));
   for (const mk of PROXIES) {
     const via = await req(mk(url), { ref: BASE + '/' });
-    if (!blocked(via)) { log('espejo OK', mk(url).slice(0, 46)); return via; }
+    if (!blocked(via)) { log('espejo OK'); return via; }
   }
   return direct || '';
 }
@@ -145,12 +163,72 @@ function qualityOf(s) {
 }
 const QRANK = { '4K': 5, '1080p': 4, '720p': 3, '480p': 2, Auto: 1, CAM: 0 };
 
+/* ---------- SHA-256 (para X-SL-Render) ---------- */
+const SHA_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+function sha256hex(msg) {
+  const bytes = [];
+  for (let i = 0; i < msg.length; i++) {
+    const c = msg.charCodeAt(i);
+    if (c < 0x80) bytes.push(c);
+    else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  const bits = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  for (let i = 7; i >= 0; i--) bytes.push(Math.floor(bits / Math.pow(2, i * 8)) & 0xff);
+
+  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const w = new Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+  for (let off = 0; off < bytes.length; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = (bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) | (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (k + S1 + ch + SHA_K[i] + w[i]) | 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      k = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] = (h[0] + a) | 0; h[1] = (h[1] + b) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
+    h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + k) | 0;
+  }
+  return h.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+function renderShield(token, shift) {
+  const min = Math.floor((Date.now() + clockSkew + (shift || 0)) / 60000);
+  return sha256hex(token + ':' + min + ':' + SHIELD_SALT).slice(0, 16);
+}
+
 /* ---------- TMDB ---------- */
 async function tmdbInfo(id, type) {
   const kind = (type === 'tv' || type === 'series') ? 'tv' : 'movie';
   const [es, en] = await Promise.all([
-    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=es-MX&append_to_response=alternative_titles`, { json: true }),
-    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=en-US`, { json: true })
+    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=es-MX&append_to_response=alternative_titles,external_ids`, { json: true }),
+    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=en-US&append_to_response=external_ids`, { json: true })
   ]);
   const d = es || en;
   if (!d) return null;
@@ -160,19 +238,36 @@ async function tmdbInfo(id, type) {
   (alt.titles || alt.results || []).forEach(t => t && t.title && titles.push(t.title));
 
   const year = Number(String(d.release_date || d.first_air_date || '').slice(0, 4)) || null;
-  return { titles: uniq(titles).slice(0, 6), year, kind };
+  const imdb = ((es && es.external_ids) || (en && en.external_ids) || {}).imdb_id || '';
+  return { titles: uniq(titles).slice(0, 6), year, kind, imdb };
 }
 
 /* ---------- búsqueda ---------- */
 function parseSearchHtml(html) {
   const out = [];
-  const re = /<a\s+href="([^"]*\/\/(?:pelicula|serie)\/[^"]+)"[^>]*>([\s\S]{0,400}?)<img[^>]*alt="([^"]*)"/gi;
+  const seen = new Set();
+  const re = /<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]{0,900}?)<\/a>/gi;
   let m;
+
   while ((m = re.exec(html)) !== null) {
-    const url = m[1].startsWith('http') ? m[1] : BASE + m[1];
-    const tail = html.slice(re.lastIndex, re.lastIndex + 260);
-    const y = /card__year">(\d{4})</.exec(tail);
-    out.push({ url, type: /\/serie\//.test(url) ? 'serie' : 'pelicula', title: decode(m[3]), year: y ? Number(y[1]) : null });
+    let href = decode(m[1]).split('#')[0].replace(/[?#].*$/, '');
+    if (!/\/(pelicula|serie)\//.test(href)) continue;
+    if (/\/persona\//.test(href)) continue;
+
+    if (href.startsWith('//')) href = 'https:' + href;
+    else if (href.startsWith('/')) href = BASE + href;
+    if (!/^https?:\/\//.test(href)) continue;
+    if (seen.has(href)) continue;
+    seen.add(href);
+
+    const inner = m[2];
+    const alt = /alt="([^"]*)"/.exec(inner);
+    const ttl = /card__title[^>]*>([^<]+)</.exec(inner);
+    let title = decode((alt && alt[1]) || (ttl && ttl[1]) || '');
+    if (!title) title = decode(inner.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 90);
+
+    const y = /card__year">((?:19|20)\d{2})</.exec(inner) || /\b((?:19|20)\d{2})\b/.exec(inner);
+    out.push({ url: href, type: /\/serie\//.test(href) ? 'serie' : 'pelicula', title, year: y ? Number(y[1]) : null });
   }
   return out;
 }
@@ -184,30 +279,24 @@ function mapSuggest(data) {
     if (!it || !it.url || it.type === 'person') continue;
     const url = it.url.startsWith('http') ? it.url : BASE + it.url;
     if (!/\/(pelicula|serie)\//.test(url)) continue;
-    out.push({
-      url,
-      type: /\/serie\//.test(url) ? 'serie' : 'pelicula',
-      title: decode(it.title || ''),
-      year: Number(it.year) || null
-    });
+    out.push({ url, type: /\/serie\//.test(url) ? 'serie' : 'pelicula', title: decode(it.title || ''), year: Number(it.year) || null });
   }
   return out;
 }
 
 async function searchTitle(title) {
+  const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(title)}`);
+  const fromHtml = parseSearchHtml(html);
+  log('HTML buscar', fromHtml.length, 'de', html.length, 'bytes');
+  if (fromHtml.length) return fromHtml;
+
   const api = await req(`${BASE}/api/search/suggest?q=${encodeURIComponent(title)}`, {
-    json: true,
-    ref: BASE + '/',
-    browser: true,
+    json: true, ref: BASE + '/', doc: true,
     headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json, text/plain, */*' }
   });
   const fromApi = mapSuggest(api);
-  if (fromApi.length) { log('API suggest', fromApi.length); return fromApi; }
-
-  const html = await getDoc(`${BASE}/buscar?q=${encodeURIComponent(title)}`);
-  const fromHtml = parseSearchHtml(html);
-  log('HTML buscar', fromHtml.length);
-  return fromHtml;
+  if (fromApi.length) log('API suggest', fromApi.length);
+  return fromApi;
 }
 
 function scoreOf(item, title, year) {
@@ -261,7 +350,7 @@ async function findEntry(info, kind) {
 /* ---------- ficha ---------- */
 function parseServers(html) {
   const groups = [];
-  const gRe = /data-lang-group="([a-z]{2,5})"/gi;
+  const gRe = /data-lang-group="([a-zA-Z]{2,5})"/gi;
   let g;
   while ((g = gRe.exec(html)) !== null) groups.push({ at: g.index, lang: g[1].toLowerCase() });
 
@@ -291,7 +380,36 @@ function parseServers(html) {
   return out;
 }
 
-/* ---------- player ---------- */
+function metaCsrf(html) {
+  const m = /<meta\s+name="csrf-token"\s+content="([^"]+)"/i.exec(html);
+  return m ? m[1] : '';
+}
+
+/* ---------- API de token ---------- */
+async function resolveToken(token, fichaUrl, csrf) {
+  const host = 'sololatino.net';
+  const xsrf = jar[host] && jar[host]['XSRF-TOKEN'];
+
+  for (const shift of [0, -60000]) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/plain, */*',
+      'X-Requested-With': 'XMLHttpRequest',
+      'X-SL-Render': renderShield(token, shift)
+    };
+    if (xsrf) headers['X-XSRF-TOKEN'] = decodeURIComponent(xsrf);
+    else if (csrf) headers['X-CSRF-TOKEN'] = csrf;
+
+    const d = await req(`${BASE}/api/player-url`, {
+      method: 'POST', ref: fichaUrl, doc: true, json: true,
+      headers, body: JSON.stringify({ t: token })
+    });
+    if (d && d.url) { log('token resuelto', d.type || ''); return d.url; }
+  }
+  return null;
+}
+
+/* ---------- cadena del player ---------- */
 function fnv1a(s) {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
@@ -304,8 +422,8 @@ const qs = obj => Object.keys(obj)
   .join('&');
 
 async function resolvePlayer(playerUrl, fichaUrl) {
-  const html = await req(playerUrl, { ref: fichaUrl, browser: true });
-  if (!html) return null;
+  const html = await req(playerUrl, { ref: fichaUrl, frame: true });
+  if (!html || isGoogle(html)) { log('player no servido', playerUrl.slice(0, 60)); return null; }
 
   const tokM = /(?:const\s+)?_t\s*=\s*['"]([^'"]{8,})['"]/.exec(html) || /data-tok="([^"]+)"/.exec(html);
   if (!tokM) { log('player sin _t'); return null; }
@@ -324,6 +442,7 @@ async function resolvePlayer(playerUrl, fichaUrl) {
   const post = params => req(`${PLAYER}/s.php`, {
     method: 'POST',
     ref: playerUrl,
+    frame: true,
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest', Origin: PLAYER },
     body: qs(Object.assign({}, params, qv ? { rt: qv } : {}, qt ? { tk: qt } : {})),
     json: true
@@ -339,8 +458,9 @@ async function resolvePlayer(playerUrl, fichaUrl) {
 
   let servers = Array.isArray(scan.s) ? scan.s : [];
   if (!servers.length && scan.langs_s) {
-    const lat = scan.langs_s.mx || scan.langs_s.LAT || scan.langs_s.lat;
-    if (Array.isArray(lat)) servers = lat;
+    const keys = Object.keys(scan.langs_s);
+    const lat = keys.find(k => /^(mx|lat|latino|LAT)$/i.test(k));
+    if (lat && Array.isArray(scan.langs_s[lat])) servers = scan.langs_s[lat];
     if (!servers.length) servers = Object.values(scan.langs_s).flat();
   }
   if (!servers.length) { log('scan sin servidores', scan.error || ''); return null; }
@@ -350,8 +470,10 @@ async function resolvePlayer(playerUrl, fichaUrl) {
     const label = Array.isArray(pair) ? pair[0] : (pair && pair.label);
     const v = Array.isArray(pair) ? pair[1] : (pair && (pair.url || pair.u));
     if (!v) continue;
+
     const d = await post({ a: '2', v, tok });
     if (!d) continue;
+
     if (d.type === 'mp4' && d.u) {
       streams.push({ label: label || 'Servidor', url: d.u, kind: 'mp4' });
     } else if (d.type === 'iframe' && d.url) {
@@ -389,60 +511,75 @@ async function getStreams(tmdbId, type, season, episode) {
     const html = await getDoc(ficha, BASE + '/');
     if (!html) { log('ficha vacía', ficha); return []; }
 
+    const csrf = metaCsrf(html);
     const servers = parseServers(html);
-    log('ficha', ficha, 'servidores', servers.length);
+    log('ficha servidores', servers.length, 'langs', uniq(servers.map(s => s.lang)).join('/'));
 
     const order = { mx: 0, lat: 0, es: 1, '': 2 };
     servers.sort((a, b) => (order[a.lang] ?? 3) - (order[b.lang] ?? 3));
+
+    // Candidatos a iframe del player
+    const targets = [];
+    const pushTarget = (url, lang, label) => {
+      if (!url) return;
+      if (targets.some(t => t.url === url)) return;
+      targets.push({ url, lang, label });
+    };
+
+    if (info.kind === 'movie' && info.imdb) pushTarget(`${PLAYER}/f/${info.imdb}`, 'mx', 'Principal');
+    for (const srv of servers) pushTarget(srv.url, srv.lang, srv.label);
+
+    for (const srv of servers) {
+      if (late()) break;
+      if (!srv.token) continue;
+      const url = await resolveToken(srv.token, ficha, csrf);
+      if (url) pushTarget(url, srv.lang, srv.label);
+    }
 
     const out = [];
     const seen = new Set();
     const langName = l => (l === 'es' ? 'Castellano' : 'Latino');
 
-    for (const srv of servers) {
+    for (const t of targets) {
       if (late()) { log('tiempo agotado'); break; }
-      const target = srv.url;
-      if (!target) continue;
-
-      if (target.indexOf(PLAYER) === 0) {
-        const got = await resolvePlayer(target, ficha);
-        if (got) {
-          for (const g of got) {
-            if (seen.has(g.url)) continue;
-            seen.add(g.url);
-            out.push({
-              name: 'SoloLatino',
-              title: `${langName(srv.lang)} · ${srv.label}${g.kind === 'iframe' ? ' (iframe)' : ''}`,
-              quality: qualityOf(g.url + ' ' + srv.label),
-              url: g.url,
-              headers: {
-                Referer: g.kind === 'iframe' ? ficha : `${PLAYER}/`,
-                Origin: PLAYER,
-                'User-Agent': ua()
-              }
-            });
-          }
-        }
-        if (!seen.has(target)) {
-          seen.add(target);
-          out.push({
-            name: 'SoloLatino',
-            title: `${langName(srv.lang)} · ${srv.label} (abrir player)`,
-            quality: 'Auto',
-            url: target,
-            headers: { Referer: ficha, 'User-Agent': ua() }
-          });
-        }
+      if (t.url.indexOf(PLAYER) !== 0) {
+        if (seen.has(t.url)) continue;
+        seen.add(t.url);
+        out.push({
+          name: 'SoloLatino',
+          title: `${langName(t.lang)} · ${t.label}`,
+          quality: 'Auto',
+          url: t.url,
+          headers: { Referer: ficha, 'User-Agent': ua() }
+        });
         continue;
       }
 
-      if (!seen.has(target)) {
-        seen.add(target);
+      const got = await resolvePlayer(t.url, ficha);
+      if (got) {
+        for (const g of got) {
+          if (seen.has(g.url)) continue;
+          seen.add(g.url);
+          out.push({
+            name: 'SoloLatino',
+            title: `${langName(t.lang)} · ${g.label}${g.kind === 'iframe' ? ' (iframe)' : ''}`,
+            quality: qualityOf(g.url + ' ' + g.label),
+            url: g.url,
+            headers: {
+              Referer: g.kind === 'iframe' ? ficha : `${PLAYER}/`,
+              Origin: PLAYER,
+              'User-Agent': ua()
+            }
+          });
+        }
+      }
+      if (!seen.has(t.url)) {
+        seen.add(t.url);
         out.push({
           name: 'SoloLatino',
-          title: `${langName(srv.lang)} · ${srv.label}`,
+          title: `${langName(t.lang)} · ${t.label} (abrir player)`,
           quality: 'Auto',
-          url: target,
+          url: t.url,
           headers: { Referer: ficha, 'User-Agent': ua() }
         });
       }
@@ -465,4 +602,4 @@ async function getStreams(tmdbId, type, season, episode) {
   }
 }
 
-module.exports = { getStreams };
+module.exports = { getStreams, _sha256hex: sha256hex };
