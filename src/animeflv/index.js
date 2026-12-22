@@ -1,9 +1,7 @@
-import { resolveEmbed, b64decode } from '../_core/resolvers.js';
-import { get } from '../_core/http.js';
-import { run, harvest, finalize, qualityOf } from '../_core/engine.js';
+import { get, pool } from '../_core/http.js';
+import { harvest, finalize, qualityOf } from '../_core/engine.js';
 import { decodeEntities, slugify, tokens } from '../_core/match.js';
-import { resolveEmbed } from '../_core/resolvers.js';
-import { pool } from '../_core/http.js';
+import { resolveEmbed, b64decode } from '../_core/resolvers.js';
 
 const BASE = 'https://www3.animeflv.net';
 const FILTER = /^\/anime\//i;
