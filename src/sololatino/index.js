@@ -1,15 +1,15 @@
 "use strict";
 /**
- * SoloLatino (Nuvio) — resolución directa.
- * Flujo: TMDB -> slug / buscar -> ficha -> servidores
- *        data-resolved-url  -> player /f/<imdb> -> _t -> /s.php a:2 -> mp4 | m3u8 | iframe
- *        data-player-token  -> POST /api/player-url (csrf + X-SL-Render) -> mismo camino
+ * SoloLatino — provider Nuvio.
+ * Cadena: TMDB -> slug/buscar -> ficha -> servidores -> extractor por host.
+ * Extractores: pelisserieshoy (/s.php) y embed69 (iframes + payload F7).
+ * Sin dependencias de Node: sha256 y AES-128-CBC en JS puro (esbuild = navegador).
  */
-const crypto = require("crypto");
 
 const BASE = "https://sololatino.net";
 const ALT_BASE = "https://sololatino.co";
 const PLAYER = "https://player.pelisserieshoy.com";
+const EMBED = "https://embed69.org";
 const TMDB = "https://api.themoviedb.org/3";
 const TMDB_KEY = "68e094699525b18a70bab2f86b1fa706";
 const SHIELD_SALT = "sololatino_render_shield_2026";
@@ -32,7 +32,6 @@ const DOC_HEADERS = {
   "Sec-Fetch-User": "?1",
   "Upgrade-Insecure-Requests": "1",
   "Cache-Control": "no-cache",
-  Pragma: "no-cache",
 };
 const FRAME_HEADERS = {
   Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -50,7 +49,7 @@ const log = (...a) => {
   } catch (_) {}
 };
 
-/* ── utilidades de texto ─────────────────────────────────────────────── */
+/* ── texto ───────────────────────────────────────────────────────────── */
 
 const clean = (s) =>
   String(s == null ? "" : s)
@@ -84,7 +83,161 @@ const slugify = (s) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
 
-/* ── jar de cookies + reloj del servidor ─────────────────────────────── */
+/* ── sha256 puro ─────────────────────────────────────────────────────── */
+
+const SHA_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256hex(input) {
+  const bytes = Array.from(new TextEncoder().encode(String(input)));
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  bytes.push(0, 0, 0, 0);
+  bytes.push((bitLen >>> 24) & 255, (bitLen >>> 16) & 255, (bitLen >>> 8) & 255, bitLen & 255);
+
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const W = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+  for (let off = 0; off < bytes.length; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      W[i] = (bytes[j] << 24) | (bytes[j + 1] << 16) | (bytes[j + 2] << 8) | bytes[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA_K[i] + W[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  return Array.from(H).map((x) => x.toString(16).padStart(8, "0")).join("");
+}
+
+/* ── AES-128-CBC (descifrado del payload F7) ─────────────────────────── */
+
+const rotl8 = (v, s) => ((v << s) | (v >>> (8 - s))) & 0xff;
+
+const AES_TABLES = (() => {
+  const sbox = new Uint8Array(256);
+  const inv = new Uint8Array(256);
+  let p = 1, q = 1;
+  do {
+    p = (p ^ (p << 1) ^ (p & 0x80 ? 0x1b : 0)) & 0xff;
+    q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xff;
+    if (q & 0x80) q ^= 0x09;
+    sbox[p] = (q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4)) ^ 0x63;
+  } while (p !== 1);
+  sbox[0] = 0x63;
+  for (let i = 0; i < 256; i++) inv[sbox[i]] = i;
+  return { sbox, inv };
+})();
+
+const gmul = (a, b) => {
+  let p = 0;
+  for (let i = 0; i < 8; i++) {
+    if (b & 1) p ^= a;
+    const hi = a & 0x80;
+    a = (a << 1) & 0xff;
+    if (hi) a ^= 0x1b;
+    b >>= 1;
+  }
+  return p;
+};
+
+function aesExpandKey(key) {
+  const w = new Uint8Array(176);
+  w.set(key);
+  let rcon = 1;
+  for (let i = 16; i < 176; i += 4) {
+    let t = [w[i - 4], w[i - 3], w[i - 2], w[i - 1]];
+    if (i % 16 === 0) {
+      t = [AES_TABLES.sbox[t[1]] ^ rcon, AES_TABLES.sbox[t[2]], AES_TABLES.sbox[t[3]], AES_TABLES.sbox[t[0]]];
+      rcon = gmul(rcon, 2);
+    }
+    for (let j = 0; j < 4; j++) w[i + j] = w[i - 16 + j] ^ t[j];
+  }
+  return w;
+}
+
+function aesDecryptBlock(input, w) {
+  const s = Uint8Array.from(input);
+  const ark = (round) => {
+    for (let i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
+  };
+  ark(10);
+  for (let r = 9; r >= 1; r--) {
+    for (let row = 1; row < 4; row++) {
+      const line = [s[row], s[row + 4], s[row + 8], s[row + 12]];
+      for (let c = 0; c < 4; c++) s[row + 4 * ((c + row) % 4)] = line[c];
+    }
+    for (let i = 0; i < 16; i++) s[i] = AES_TABLES.inv[s[i]];
+    ark(r);
+    for (let c = 0; c < 4; c++) {
+      const i = c * 4;
+      const a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+      s[i] = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
+      s[i + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
+      s[i + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
+      s[i + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
+    }
+  }
+  for (let row = 1; row < 4; row++) {
+    const line = [s[row], s[row + 4], s[row + 8], s[row + 12]];
+    for (let c = 0; c < 4; c++) s[row + 4 * ((c + row) % 4)] = line[c];
+  }
+  for (let i = 0; i < 16; i++) s[i] = AES_TABLES.inv[s[i]];
+  ark(0);
+  return s;
+}
+
+const b64bytes = (s) => {
+  const norm64 = String(s).replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm64 + "=".repeat((4 - (norm64.length % 4)) % 4);
+  try {
+    return Uint8Array.from(atob(pad), (c) => c.charCodeAt(0));
+  } catch (_) {
+    return null;
+  }
+};
+
+function aesCbcDecrypt(ct, key, iv) {
+  const w = aesExpandKey(key);
+  const out = new Uint8Array(ct.length);
+  let prev = iv;
+  for (let i = 0; i < ct.length; i += 16) {
+    const block = ct.subarray(i, i + 16);
+    const dec = aesDecryptBlock(block, w);
+    for (let j = 0; j < 16; j++) out[i + j] = dec[j] ^ prev[j];
+    prev = block;
+  }
+  const pad = out[out.length - 1];
+  return pad > 0 && pad <= 16 ? out.subarray(0, out.length - pad) : out;
+}
+
+/* ── jar + reloj del servidor ────────────────────────────────────────── */
 
 const jar = Object.create(null);
 let clockSkew = 0;
@@ -92,9 +245,7 @@ let clockSkew = 0;
 function cookieHeader(host) {
   const box = jar[host];
   if (!box) return "";
-  return Object.keys(box)
-    .map((k) => k + "=" + box[k])
-    .join("; ");
+  return Object.keys(box).map((k) => k + "=" + box[k]).join("; ");
 }
 
 function storeCookies(host, res) {
@@ -126,8 +277,6 @@ function storeCookies(host, res) {
   }
 }
 
-const sha256hex = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
-
 function shield(token, skew) {
   const minute = Math.floor((Date.now() + clockSkew + (skew || 0)) / 60000);
   return sha256hex(token + ":" + minute + ":" + SHIELD_SALT).slice(0, 16);
@@ -147,12 +296,7 @@ const fnv1a = (s) => {
 async function req(url, o) {
   o = o || {};
   const host = (String(url).match(/^https?:\/\/([^/]+)/) || [])[1] || "";
-  const method = o.method || "GET";
-  const headers = Object.assign(
-    { "User-Agent": o.ua || ua() },
-    o.frame ? FRAME_HEADERS : DOC_HEADERS,
-    o.headers || {}
-  );
+  const headers = Object.assign({ "User-Agent": o.ua || ua() }, o.frame ? FRAME_HEADERS : DOC_HEADERS, o.headers || {});
   if (o.ref) headers.Referer = o.ref;
   if (o.origin) headers.Origin = o.origin;
   const ck = cookieHeader(host);
@@ -162,13 +306,7 @@ async function req(url, o) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), o.timeout || 12000);
   try {
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: o.body,
-      redirect: "follow",
-      signal: ctrl.signal,
-    });
+    const res = await fetch(url, { method: o.method || "GET", headers, body: o.body, redirect: "follow", signal: ctrl.signal });
     storeCookies(host, res);
     const text = await res.text();
     if (!res.ok) log("HTTP", res.status, url);
@@ -182,7 +320,7 @@ async function req(url, o) {
     }
     return out;
   } catch (e) {
-    log("fallo red", url.slice(0, 70), e && e.message);
+    log("red", url.slice(0, 70), e && e.message);
     return null;
   } finally {
     clearTimeout(timer);
@@ -191,9 +329,7 @@ async function req(url, o) {
 
 async function fetchDoc(url) {
   let r = await req(url, { ref: BASE + "/" });
-  if ((!r || !r.ok) && url.indexOf(BASE) === 0) {
-    r = await req(url.replace(BASE, ALT_BASE), { ref: ALT_BASE + "/" });
-  }
+  if ((!r || !r.ok) && url.indexOf(BASE) === 0) r = await req(url.replace(BASE, ALT_BASE), { ref: ALT_BASE + "/" });
   return r && r.ok ? r.text : null;
 }
 
@@ -202,10 +338,7 @@ async function fetchDoc(url) {
 async function tmdbInfo(id, type) {
   const kind = type === "tv" || type === "series" ? "tv" : "movie";
   const mk = (lang, extra) =>
-    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=${lang}${extra}`, {
-      json: true,
-      headers: { Accept: "application/json" },
-    });
+    req(`${TMDB}/${kind}/${id}?api_key=${TMDB_KEY}&language=${lang}${extra}`, { json: true, headers: { Accept: "application/json" } });
 
   const [mx, en, es] = await Promise.all([
     mk("es-MX", "&append_to_response=alternative_titles,external_ids"),
@@ -217,18 +350,13 @@ async function tmdbInfo(id, type) {
   if (!base) return null;
 
   const titles = [base.title, base.name, base.original_title, base.original_name];
-  if (mx && mx.json) titles.push(mx.json.title, mx.json.name);
-  if (en && en.json) titles.push(en.json.title, en.json.name);
-  if (es && es.json) titles.push(es.json.title, es.json.name);
-
+  [mx, en, es].forEach((r) => r && r.json && titles.push(r.json.title, r.json.name));
   const alts = (mx && mx.json && mx.json.alternative_titles) || {};
   (alts.titles || alts.results || []).forEach((t) => t && t.title && titles.push(t.title));
 
-  const year =
-    Number(String(base.release_date || base.first_air_date || "").slice(0, 4)) || null;
+  const year = Number(String(base.release_date || base.first_air_date || "").slice(0, 4)) || null;
   const imdb =
-    ((mx && mx.json && mx.json.external_ids) || (en && en.json && en.json.external_ids) || {})
-      .imdb_id || "";
+    ((mx && mx.json && mx.json.external_ids) || (en && en.json && en.json.external_ids) || {}).imdb_id || "";
 
   return { titles: uniq(titles).slice(0, 8), year, kind, imdb };
 }
@@ -257,7 +385,7 @@ function slugCandidates(t) {
       if (!s) continue;
       out.add(s);
       if (t.year) out.add(s + "-" + t.year);
-      if (/^los |^las |^el |^la |^the /i.test(q)) out.add(slugify(q.replace(/^(los|las|el|la|the)\s+/i, "")));
+      if (/^(los|las|el|la|the)\s/i.test(q)) out.add(slugify(q.replace(/^(los|las|el|la|the)\s+/i, "")));
       if (/^avengers\b/i.test(s)) out.add(s.replace(/^avengers/, "vengadores"));
     }
   }
@@ -303,12 +431,7 @@ function parseCards(html, type) {
     const ttl = /card__title[^>]*>([^<]+)</.exec(block);
     const label = clean(alt && alt[1] ? alt[1] : ttl ? ttl[1] : block.replace(/<[^>]+>/g, " ").slice(0, 90));
     const yr = /card__year">((?:19|20)\d{2})</.exec(block) || /\b((?:19|20)\d{2})\b/.exec(block);
-    out.push({
-      url,
-      type: /\/serie\//.test(url) ? "serie" : "pelicula",
-      title: label,
-      year: yr ? Number(yr[1]) : null,
-    });
+    out.push({ url, type: /\/serie\//.test(url) ? "serie" : "pelicula", title: label, year: yr ? Number(yr[1]) : null });
   }
   return out.filter((c) => (type ? c.type === type : true));
 }
@@ -316,24 +439,22 @@ function parseCards(html, type) {
 async function probeSlug(slug, type) {
   const url = `${BASE}/${type}/${slug}`;
   const r = await req(url, { ref: BASE + "/" });
-  if (!r || !r.ok) return null;
-  if (!/server-btn|data-player-token/.test(r.text)) return null;
-  log("slug directo OK", slug);
+  if (!r || !r.ok || !/server-btn|data-player-token/.test(r.text)) return null;
+  log("slug OK", slug);
   return url;
 }
 
 async function searchSite(query, type) {
   const tipo = type === "serie" ? "series" : "peliculas";
   const html = await fetchDoc(`${BASE}/buscar?q=${encodeURIComponent(query)}&tipo=${tipo}`);
-  if (!html) return [];
-  return parseCards(html, type);
+  return html ? parseCards(html, type) : [];
 }
 
 async function searchSuggest(query) {
   const r = await req(`${BASE}/api/search/suggest?q=${encodeURIComponent(query)}`, {
     json: true,
-    headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
     ref: BASE + "/",
+    headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
   });
   const arr = r && r.json;
   if (!Array.isArray(arr)) return [];
@@ -351,37 +472,29 @@ async function findEntry(info, kind) {
   const want = kind === "tv" ? "serie" : "pelicula";
   const found = [];
   const seen = new Set();
+  const keep = (c) => {
+    if (!c || seen.has(c.url)) return;
+    seen.add(c.url);
+    found.push(c);
+  };
 
   for (const slug of slugCandidates(info)) {
     if (found.some((f) => f.type === want && scoreOf(f, info.titles[0], info.year) <= 2)) break;
     const hit = await probeSlug(slug, want);
-    if (hit && !seen.has(hit)) {
-      seen.add(hit);
-      found.push({ url: hit, type: want, title: slug.replace(/-/g, " "), year: info.year });
-    }
+    if (hit) keep({ url: hit, type: want, title: slug.replace(/-/g, " "), year: info.year });
   }
 
   if (!found.length) {
     for (const title of info.titles.slice(0, 2)) {
       for (const q of queryVariants(title)) {
-        for (const c of await searchSite(q, want)) {
-          if (seen.has(c.url)) continue;
-          seen.add(c.url);
-          found.push(c);
-        }
+        (await searchSite(q, want)).forEach(keep);
         if (found.length >= 6) break;
       }
       if (found.length >= 6) break;
     }
   }
 
-  if (!found.length) {
-    for (const c of await searchSuggest(info.titles[0] || "")) {
-      if (seen.has(c.url)) continue;
-      seen.add(c.url);
-      found.push(c);
-    }
-  }
+  if (!found.length) (await searchSuggest(info.titles[0] || "")).forEach(keep);
 
   let best = null;
   let bestScore = Infinity;
@@ -415,18 +528,12 @@ function parseFicha(html) {
   const bre = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
   let b;
   while ((b = bre.exec(html)) !== null) {
-    const attrs = b[1];
-    if (!/server-btn/i.test(attrs)) continue;
-    const resolved = /data-resolved-url="([^"]+)"/i.exec(attrs);
-    const token = /data-player-token="([^"]+)"/i.exec(attrs);
+    if (!/server-btn/i.test(b[1])) continue;
+    const resolved = /data-resolved-url="([^"]+)"/i.exec(b[1]);
+    const token = /data-player-token="([^"]+)"/i.exec(b[1]);
     if (!resolved && !token) continue;
     const label = clean(b[2].replace(/<[^>]+>/g, " ")).replace(/^[^\wÁÉÍÓÚÑáéíóúñ+]+/, "");
-    out.push({
-      lang: langAt(b.index),
-      label: label || "Servidor",
-      url: resolved ? clean(resolved[1]) : "",
-      token: token ? clean(token[1]) : "",
-    });
+    out.push({ lang: langAt(b.index), label: label || "Servidor", url: resolved ? clean(resolved[1]) : "", token: token ? clean(token[1]) : "" });
   }
   return out;
 }
@@ -436,7 +543,7 @@ const csrfFrom = (html) => {
   return m ? m[1] : "";
 };
 
-/* ── resolución ──────────────────────────────────────────────────────── */
+/* ── resolución de token ─────────────────────────────────────────────── */
 
 async function resolveToken(token, ref, csrf) {
   await req(`${BASE}/sanctum/csrf-cookie`, { ref });
@@ -456,13 +563,7 @@ async function resolveToken(token, ref, csrf) {
     if (xsrf) headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf);
     else if (csrf) headers["X-CSRF-TOKEN"] = csrf;
 
-    const r = await req(`${BASE}/api/player-url`, {
-      method: "POST",
-      ref,
-      json: true,
-      headers,
-      body: JSON.stringify({ t: token }),
-    });
+    const r = await req(`${BASE}/api/player-url`, { method: "POST", ref, json: true, headers, body: JSON.stringify({ t: token }) });
     const d = r && r.json;
     if (d && d.url) {
       log("token resuelto", d.type || "");
@@ -476,16 +577,78 @@ async function resolveToken(token, ref, csrf) {
   return null;
 }
 
-async function parsePlayer(html, playerUrl) {
-  if (!html) return null;
-  if (!/_t\s*=\s*['"]|data-tok="/.test(html) && /Ver en SoloLatino\.net/.test(html)) {
-    log("player no servido", playerUrl.slice(0, 60));
-    return null;
+/* ── extractores ─────────────────────────────────────────────────────── */
+
+const AD_HOSTS = /(popads|profiton|displayvertising|adsco|doubleclick|googlesyndication|google\.com|about:blank|jamesamas|duppabergall|geodesyenisle|ormondhathor|townistchechia|souldearth|richesepirot|dottlergweducs|sekarequipt)/i;
+const isVideo = (u) => /\.(m3u8|mp4|mkv)(\?|$)/i.test(u);
+
+function iframesOf(html, ref) {
+  const out = [];
+  const re = /<iframe\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    let u = clean(m[1]);
+    if (!u || u.startsWith("about:")) continue;
+    if (u.startsWith("//")) u = "https:" + u;
+    else if (u.startsWith("/")) {
+      try {
+        u = new URL(u, ref).href;
+      } catch (_) {
+        continue;
+      }
+    }
+    if (!/^https?:/.test(u) || AD_HOSTS.test(u)) continue;
+    const tag = m[0];
+    if (/\bwidth=["']?[01]["']?/i.test(tag) && /\bheight=["']?[01]["']?/i.test(tag)) continue;
+    out.push(u);
   }
+  return uniq(out);
+}
+
+function f7Payload(html) {
+  const pick = (k) => {
+    const m = new RegExp('"' + k + '"\\s*:\\s*"([^"]+)"').exec(html) || new RegExp("\\b" + k + "\\s*[:=]\\s*'([^']+)'").exec(html);
+    return m ? m[1] : "";
+  };
+  const ct = pick("ct");
+  const iv = pick("iv");
+  const salt = pick("s") || pick("salt");
+  if (!ct || !iv) return null;
+  return { ct, iv, salt };
+}
+
+function decodeF7(html) {
+  const p = f7Payload(html);
+  if (!p) return [];
+  try {
+    const keyHex = sha256hex(p.ct + p.salt).slice(0, 32);
+    const key = Uint8Array.from(keyHex.match(/../g), (h) => parseInt(h, 16));
+    const iv = b64bytes(p.iv);
+    const ct = b64bytes(p.ct);
+    if (!iv || !ct || iv.length !== 16) return [];
+    const plain = new TextDecoder().decode(aesCbcDecrypt(ct, key, iv));
+    const out = [];
+    const push = (u) => {
+      if (u && /^https?:/.test(u) && !out.includes(u)) out.push(u);
+    };
+    const j = JSON.parse(plain);
+    [j.source, j.file, j.direct_access_url, j.url].forEach(push);
+    if (Array.isArray(j.sources)) j.sources.forEach((s) => push(typeof s === "string" ? s : s && s.file));
+    (plain.match(/https?:\\?\/\\?\/[^"'\\\s]+/g) || []).forEach((u) => push(u.replace(/\\\//g, "/")));
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+async function pelisPlayer(url, ref) {
+  const r = await req(url, { ref, frame: true });
+  if (!r || !r.ok) return [];
+  const html = r.text;
   const t = /(?:const\s+)?_t\s*=\s*['"]([^'"]{8,})['"]/.exec(html) || /data-tok="([^"]+)"/.exec(html);
   if (!t) {
     log("player sin _t");
-    return null;
+    return [];
   }
   const tok = t[1];
   const qc = (/_qc\s*=\s*"([^"]+)"/.exec(html) || [])[1] || "";
@@ -498,21 +661,15 @@ async function parsePlayer(html, playerUrl) {
   const tk = rt && qc ? fnv1a(rt + "|clk|" + qc) : "";
 
   const post = (fields) => {
-    const body = Object.keys(Object.assign({}, fields, rt ? { rt } : {}, tk ? { tk } : {}))
-      .filter((k) => fields[k] != null || k === "rt" || k === "tk")
-      .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(Object.assign({}, fields, { rt, tk })[k]))
-      .join("&");
+    const all = Object.assign({}, fields, rt ? { rt } : {}, tk ? { tk } : {});
+    const body = Object.keys(all).map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(all[k])).join("&");
     return req(`${PLAYER}/s.php`, {
       method: "POST",
-      ref: playerUrl,
+      ref: url,
       frame: true,
       json: true,
       origin: PLAYER,
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-Requested-With": "XMLHttpRequest",
-        Accept: "application/json, text/plain, */*",
-      },
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Requested-With": "XMLHttpRequest", Accept: "application/json, text/plain, */*" },
       body,
     });
   };
@@ -525,7 +682,7 @@ async function parsePlayer(html, playerUrl) {
     scan = await post({ a: "1", tok });
     d = scan && scan.json;
   }
-  if (!d) return null;
+  if (!d) return [];
 
   const list = Array.isArray(d.s) ? d.s : [];
   const out = [];
@@ -542,25 +699,65 @@ async function parsePlayer(html, playerUrl) {
       const sig = x.sig || x.signature || "";
       out.push({
         label: label || "Servidor",
-        url: `${PLAYER}/p.php?url=${encodeURIComponent(x.u)}&sig=${encodeURIComponent(sig)}${
-          x.ctx ? "&ctx=" + encodeURIComponent(x.ctx) : ""
-        }`,
+        url: `${PLAYER}/p.php?url=${encodeURIComponent(x.u)}&sig=${encodeURIComponent(sig)}${x.ctx ? "&ctx=" + encodeURIComponent(x.ctx) : ""}`,
         kind: "m3u8",
       });
     }
   }
-  log("resueltos", out.length, "de", list.length);
+  log("pelis resueltos", out.length, "de", list.length);
   return out;
+}
+
+async function embed69(url, ref) {
+  const r = await req(url, { ref: ref || EMBED + "/", frame: true });
+  if (!r || !r.ok) return [];
+  const html = r.text;
+
+  const direct = decodeF7(html);
+  if (direct.length) {
+    log("F7 ok", direct.length);
+    return direct.map((u) => ({ label: "Embed69", url: u, kind: isVideo(u) ? "m3u8" : "iframe" }));
+  }
+
+  const frames = iframesOf(html, r.url);
+  const out = [];
+  for (const f of frames) {
+    if (f.indexOf(PLAYER) === 0) {
+      const deep = await pelisPlayer(f, url);
+      deep.forEach((x) => out.push(x));
+      continue;
+    }
+    out.push({ label: "Embed69", url: f, kind: isVideo(f) ? "m3u8" : "iframe" });
+  }
+  return out;
+}
+
+async function extract(url, ref) {
+  try {
+    if (url.indexOf(EMBED) === 0) return await embed69(url, ref);
+    if (url.indexOf(PLAYER) === 0) {
+      const deep = await pelisPlayer(url, ref);
+      if (deep.length) return deep;
+    }
+    if (isVideo(url)) return [{ label: "Directo", url, kind: "m3u8" }];
+    const r = await req(url, { ref, frame: true });
+    if (!r || !r.ok) return [];
+    const f7 = decodeF7(r.text);
+    if (f7.length) return f7.map((u) => ({ label: "Servidor", url: u, kind: isVideo(u) ? "m3u8" : "iframe" }));
+    return iframesOf(r.text, r.url).map((f) => ({ label: "Servidor", url: f, kind: isVideo(f) ? "m3u8" : "iframe" }));
+  } catch (e) {
+    log("extractor", e && e.message);
+    return [];
+  }
 }
 
 /* ── calidad ─────────────────────────────────────────────────────────── */
 
 const QSCORE = { "2160p": 4, "1440p": 3, "1080p": 3, "720p": 2, "480p": 1, "360p": 0, Auto: 1 };
-
-function qualityOf(text) {
+const qualityOf = (text) => {
   const m = /\b(2160|1440|1080|720|480|360)p\b/i.exec(text || "");
   return m ? m[1] + "p" : "Auto";
-}
+};
 
 /* ── principal ───────────────────────────────────────────────────────── */
 
@@ -582,9 +779,7 @@ async function getStreams(tmdbId, type, season, episode) {
     }
 
     let fichaUrl = hit.url;
-    if (info.kind === "tv") {
-      fichaUrl = `${hit.url.replace(/\/$/, "")}/temporada-${season || 1}/episodio-${episode || 1}`;
-    }
+    if (info.kind === "tv") fichaUrl = `${hit.url.replace(/\/$/, "")}/temporada-${season || 1}/episodio-${episode || 1}`;
 
     const html = await fetchDoc(fichaUrl);
     if (!html) {
@@ -604,10 +799,8 @@ async function getStreams(tmdbId, type, season, episode) {
       if (!url || pool.some((p) => p.url === url)) return;
       pool.push({ url, lang, label });
     };
+    servers.forEach((s) => add(s.url, s.lang, s.label));
 
-    for (const s of servers) add(s.url, s.lang, s.label);
-
-    // Solo los servidores sin URL resuelta necesitan el endpoint de token.
     for (const s of servers) {
       if (over()) break;
       if (!s.token || s.url) continue;
@@ -615,7 +808,8 @@ async function getStreams(tmdbId, type, season, episode) {
       if (u) add(u, s.lang, s.label);
     }
 
-    if (!pool.length && info.kind === "movie" && info.imdb) add(`${PLAYER}/f/${info.imdb}`, "mx", "Principal");
+    // Ruta corta: el reproductor de embed69 por IMDb, sin pasar por el API.
+    if (info.kind === "movie" && info.imdb) add(`${EMBED}/f/${info.imdb}`, "mx", "Embed69");
 
     const langLabel = (l) => (l === "es" ? "Castellano" : "Latino");
     const out = [];
@@ -626,34 +820,26 @@ async function getStreams(tmdbId, type, season, episode) {
         log("tiempo agotado");
         break;
       }
-      const onPlayer = p.url.indexOf(PLAYER) === 0;
-      if (onPlayer) {
-        const html2 = await req(p.url, { ref: fichaUrl, frame: true });
-        const deep = html2 && html2.ok ? await parsePlayer(html2.text, p.url) : null;
-        if (deep) {
-          for (const s of deep) {
-            if (seen.has(s.url)) continue;
-            seen.add(s.url);
-            out.push({
-              name: "SoloLatino",
-              title: `${langLabel(p.lang)} · ${s.label}${s.kind === "iframe" ? " (iframe)" : ""}`,
-              quality: qualityOf(s.url + " " + s.label),
-              url: s.url,
-              headers: {
-                Referer: s.kind === "iframe" ? fichaUrl : PLAYER + "/",
-                Origin: PLAYER,
-                "User-Agent": ua(),
-              },
-            });
-          }
-          continue;
+      const found = await extract(p.url, fichaUrl);
+      if (found.length) {
+        for (const s of found) {
+          if (seen.has(s.url)) continue;
+          seen.add(s.url);
+          out.push({
+            name: "SoloLatino",
+            title: `${langLabel(p.lang)} · ${s.label}${s.kind === "iframe" ? " (iframe)" : ""}`,
+            quality: qualityOf(s.url + " " + s.label),
+            url: s.url,
+            headers: { Referer: p.url, Origin: p.url.startsWith(PLAYER) ? PLAYER : EMBED, "User-Agent": ua() },
+          });
         }
+        continue;
       }
       if (seen.has(p.url)) continue;
       seen.add(p.url);
       out.push({
         name: "SoloLatino",
-        title: `${langLabel(p.lang)} · ${p.label}${onPlayer ? " (abrir player)" : ""}`,
+        title: `${langLabel(p.lang)} · ${p.label} (iframe)`,
         quality: "Auto",
         url: p.url,
         headers: { Referer: fichaUrl, "User-Agent": ua() },
@@ -661,13 +847,7 @@ async function getStreams(tmdbId, type, season, episode) {
     }
 
     if (!out.length) {
-      out.push({
-        name: "SoloLatino",
-        title: "Latino · Abrir en el sitio",
-        quality: "Auto",
-        url: fichaUrl,
-        headers: { Referer: BASE + "/", "User-Agent": ua() },
-      });
+      out.push({ name: "SoloLatino", title: "Latino · Abrir en el sitio", quality: "Auto", url: fichaUrl, headers: { Referer: BASE + "/", "User-Agent": ua() } });
     }
 
     log("total", out.length);
