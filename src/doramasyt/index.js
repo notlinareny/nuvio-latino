@@ -10,6 +10,7 @@ const site = {
   name: 'DoramaYT',
   base: BASE,
   lang: 'Sub',
+  searchPath: '/?s=',
 
   async search(self, query) {
     try {
